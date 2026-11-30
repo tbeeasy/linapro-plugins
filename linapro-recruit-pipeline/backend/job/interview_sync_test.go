@@ -1,12 +1,14 @@
-// interview_sync_test.go 验证需求2「面试状态同步」重构后（FB-7）的关键行为：
-//   - 组合键工具（compositeKey/normalizeID/buildCompositeIndex）按 applicationId+轮次 建索引，
-//     并兼容 Bitable 数字列回读的科学计数法。
-//   - syncUnarchived 路径一：未归档候选人逐面试轮次 upsert，已应约视频面试补视频链接，
-//     未应约取归档原因；命中组合键更新、未命中新建。
+// interview_sync_test.go 验证需求2「面试状态同步」的关键行为：
+//   - 组合键工具（compositeKey/roundKey/normalizeID）按 applicationId+groupInterviewId 建索引，
+//     并兼容 Bitable 数字列回读的科学计数法；任一段为空时不可定位。
+//   - syncUnarchived 路径一：未归档候选人逐条面试 upsert，已应约视频面试补视频链接，
+//     未应约取归档原因；同轮次多面试官各自成行；缺 groupInterviewId 的面试跳过；
+//     招聘HR 取 basicInfo.owner 工号经 Persons 旁路写入。
 //   - syncArchived 路径二：已归档候选人仅更新是否应约 + 未应约原因，无匹配行时跳过。
 //   - beijingYesterdayRange 生成北京时间「昨日0点~当前」范围。
 //
 // 测试自包含且顺序无关：每个测试自行构造 Moka HTTP 替身与配置，不依赖共享状态。
+
 package job
 
 import (
@@ -14,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,21 +32,28 @@ import (
 // defaultTestColumns 返回测试用的面试状态表列名集合。
 func defaultTestColumns() interviewColumns {
 	return interviewColumns{
-		applicationID:  "申请ID",
-		interviewRound: "面试轮次",
-		candidateName:  "姓名",
-		interviewType:  "面试方式",
-		interviewTime:  "面试时间",
-		interviewer:    "面试官",
-		videoURL:       "视频面试链接",
-		attendResult:   "是否应约",
-		unattendReason: "未应约原因",
+		applicationID:    "申请ID",
+		groupInterviewID: "groupInterviewId",
+		interviewRound:   "面试轮次",
+		candidateName:    "姓名",
+		interviewType:    "面试方式",
+		interviewTime:    "面试时间",
+		interviewer:      "面试官",
+		recruitHR:        "招聘HR",
+		videoURL:         "视频面试链接",
+		attendResult:     "是否应约",
+		unattendReason:   "未应约原因",
 	}
 }
 
-// testInterviewerResolver 是「多工号 → open_id 集合」解析替身（empcap 复数版的替身）：
-// 每个工号映射到 ou_<工号>，未传工号返回空集合。用于验证面试官人员列经 Persons 旁路写入。
-func testInterviewerResolver(employeeNos []string) []string {
+// testKeyCols 返回测试用的组合键列（applicationId + groupInterviewId）。
+func testKeyCols(cols interviewColumns) []string {
+	return []string{cols.applicationID, cols.groupInterviewID}
+}
+
+// testOpenIDResolver 是「多工号 → open_id 集合」解析替身（empcap 复数版的替身）：
+// 每个工号映射到 ou_<工号>，未传工号返回空集合。面试官与招聘HR 共用。
+func testOpenIDResolver(employeeNos []string) []string {
 	ids := make([]string, 0, len(employeeNos))
 	for _, no := range employeeNos {
 		if no != "" {
@@ -69,39 +79,52 @@ func TestNormalizeID(t *testing.T) {
 	}
 }
 
-// TestCompositeKey 验证组合键对 applicationId 数值归一化、对轮次去空白后一致。
+// TestCompositeKey 验证组合键两段都做数值归一化；任一段为空时返回空串（不可定位）。
 func TestCompositeKey(t *testing.T) {
-	k1 := compositeKey("425436988", "初试")
-	k2 := compositeKey("4.25436988e+08", " 初试 ")
-	if k1 != k2 {
+	if k1, k2 := compositeKey("425436988", "46298861"), compositeKey("4.25436988e+08", " 4.6298861e+07 "); k1 != k2 {
 		t.Fatalf("组合键应一致: %q vs %q", k1, k2)
+	}
+	if compositeKey("425436988", "46298861") == compositeKey("425436988", "46298862") {
+		t.Fatal("不同 groupInterviewId 的组合键不应相同")
+	}
+	if k := compositeKey("425436988", ""); k != "" {
+		t.Fatalf("groupInterviewId 为空应返回空串, got %q", k)
+	}
+	if k := compositeKey("", "46298861"); k != "" {
+		t.Fatalf("applicationId 为空应返回空串, got %q", k)
 	}
 }
 
-// TestBuildExistingRows_CompositeKey 验证按 applicationId+轮次 组合键投影现有记录：
-// applicationId 科学计数法归一化、applicationId/轮次均空的行被跳过、人员列 open_id 集合旁路携带。
+// TestRoundKey 验证面试条目组合键：与表内回读值同口径；groupInterviewId 缺失时返回空串。
+func TestRoundKey(t *testing.T) {
+	if got, want := roundKey(123, mokabackend.InterviewRound{GroupInterviewID: 1001}), compositeKey("123", "1001"); got != want {
+		t.Fatalf("roundKey: got %q want %q", got, want)
+	}
+	if got := roundKey(123, mokabackend.InterviewRound{RoundName: "初试"}); got != "" {
+		t.Fatalf("缺 groupInterviewId 应返回空串, got %q", got)
+	}
+}
+
+// TestBuildExistingRows_CompositeKey 验证按 applicationId+groupInterviewId 组合键投影现有记录：
+// 科学计数法归一化、同轮次不同 groupInterviewId 各自成键、任一键列为空的行被跳过。
 func TestBuildExistingRows_CompositeKey(t *testing.T) {
 	existing := map[string]lark.ExistingRecord{
-		"rec1": {Fields: lark.Row{"申请ID": "425436988", "面试轮次": "初试"}},
-		"rec2": {Fields: lark.Row{"申请ID": "4.25436988e+08", "面试轮次": "复试"}},
-		"rec3": {Fields: lark.Row{"申请ID": "", "面试轮次": ""}}, // 应跳过
+		"rec1": {Fields: lark.Row{"申请ID": "425436988", "groupInterviewId": "1001", "面试轮次": "一面"}},
+		"rec2": {Fields: lark.Row{"申请ID": "4.25436988e+08", "groupInterviewId": "1002", "面试轮次": "一面"}},
+		"rec3": {Fields: lark.Row{"申请ID": "425436988", "groupInterviewId": "", "面试轮次": "复试"}}, // 应跳过
 	}
-	keyOf := func(f lark.Row) string {
-		k := compositeKey(f["申请ID"], f["面试轮次"])
-		if k == compositeKeySep {
-			return ""
-		}
-		return k
-	}
-	rows := buildExistingRows(existing, keyOf)
+	cols := defaultTestColumns()
+	rows := buildExistingRows(existing, func(f lark.Row) string {
+		return compositeKey(f[cols.applicationID], f[cols.groupInterviewID])
+	})
 	if len(rows) != 2 {
 		t.Fatalf("expected 2 rows, got %d", len(rows))
 	}
-	if rows[compositeKey("425436988", "初试")].recordID != "rec1" {
-		t.Errorf("初试行索引错误: %v", rows)
+	if rows[compositeKey("425436988", "1001")].recordID != "rec1" {
+		t.Errorf("1001 行索引错误: %v", rows)
 	}
-	if rows[compositeKey("425436988", "复试")].recordID != "rec2" {
-		t.Errorf("复试行索引错误(科学计数法归一化失败): %v", rows)
+	if rows[compositeKey("425436988", "1002")].recordID != "rec2" {
+		t.Errorf("1002 行索引错误(科学计数法归一化失败): %v", rows)
 	}
 }
 
@@ -149,21 +172,22 @@ func mokaEhrServer(t *testing.T, unarchivedResp, archivedResp, videoResp string,
 }
 
 // TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason 验证路径一：
-//   - 已命中组合键的轮次走 update；未命中的走 create（补齐 applicationId+轮次列）。
+//   - 已命中组合键的面试走 update；未命中的走 create（补齐 applicationId+groupInterviewId 键列与面试轮次列）。
 //   - 已应约视频面试且 interviewInfo 内链接为空时，调 interview-information 补视频链接。
-//   - 未应约轮次写入归档原因作为未应约原因。
+//   - 未应约面试写入归档原因作为未应约原因。
+//   - 招聘HR 取 basicInfo.owner.employeeId（为空回退 number），同一申请的全部面试行写同一 open_id。
 func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
-	// 候选人 A(123)：初试=已应约视频面试(链接空,需补)；复试=已取消(未应约)。
-	// 候选人 B(456)：初试=已应约现场面试(不调视频接口)。
+	// 候选人 A(123，owner 工号 HR01)：初试=已应约视频面试(链接空,需补)；复试=已取消(未应约)。
+	// 候选人 B(456，owner 只有 number=HR02)：初试=已应约现场面试(不调视频接口)。
 	const unarchived = `{"code":200,"msg":"success","data":[
-		{"basicInfo":{"applicationId":123,"name":"张三","archived":false,"archiveReasons":"候选人时间冲突"},
+		{"basicInfo":{"applicationId":123,"name":"张三","archived":false,"archiveReasons":"候选人时间冲突","owner":{"name":"HR甲","employeeId":"HR01","number":"HR01"}},
 		 "interviewInfo":[
-			{"round":1,"roundName":"初试","interviewType":"视频面试","status":"未结束","startTime":1706522400000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"面试官甲","employeeId":"GZ000060"}}]},
-			{"round":2,"roundName":"复试","interviewType":"现场面试","status":"已取消","startTime":1706608800000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"面试官乙","employeeId":"GZ000061"}}]}
+			{"groupInterviewId":1001,"round":1,"roundName":"初试","interviewType":"视频面试","status":"未结束","startTime":1706522400000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"面试官甲","employeeId":"GZ000060"}}]},
+			{"groupInterviewId":1002,"round":2,"roundName":"复试","interviewType":"现场面试","status":"已取消","startTime":1706608800000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"面试官乙","employeeId":"GZ000061"}}]}
 		 ]},
-		{"basicInfo":{"applicationId":456,"name":"李四","archived":false},
+		{"basicInfo":{"applicationId":456,"name":"李四","archived":false,"owner":{"name":"HR乙","employeeId":"","number":"HR02"}},
 		 "interviewInfo":[
-			{"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"面试官丙","employeeId":"GZ000070"}},{"interviewer":{"name":"面试官丁","employeeId":"GZ000071"}}]}
+			{"groupInterviewId":2001,"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"面试官丙","employeeId":"GZ000070"}},{"interviewer":{"name":"面试官丁","employeeId":"GZ000071"}}]}
 		 ]}
 	]}`
 	const videoResp = `{"code":0,"success":true,"msg":"成功","data":[
@@ -174,14 +198,12 @@ func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	keyCols := []string{cols.applicationID, cols.interviewRound}
-	// 现有行：A 的初试已存在（业务列为空，故走 update 且各列因与空值不同全部纳入变更），
-	// 其余未命中（走 create）。
+	// 现有行：A 的初试（1001）已存在（业务列为空，故走 update），其余未命中（走 create）。
 	existingRows := map[string]existingRow{
-		compositeKey("123", "初试"): {recordID: "recA1", fields: lark.Row{"申请ID": "123", "面试轮次": "初试"}},
+		compositeKey("123", "1001"): {recordID: "recA1", fields: lark.Row{"申请ID": "123", "groupInterviewId": "1001"}},
 	}
 
-	creates, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, keyCols, map[string]int{}, testInterviewerResolver)
+	creates, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -194,7 +216,7 @@ func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
 		t.Fatalf("interview-information 请求体应含 operatorEmail: %q", gotVideoBody)
 	}
 
-	// update：A 的初试。补齐了视频链接、已应约。
+	// update：A 的初试。补齐了视频链接、已应约、面试轮次。
 	if len(updates) != 1 {
 		t.Fatalf("expected 1 update, got %d", len(updates))
 	}
@@ -211,51 +233,158 @@ func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
 	if u.Fields["面试方式"] != "视频面试" {
 		t.Errorf("A初试面试方式: %q", u.Fields["面试方式"])
 	}
+	if u.Fields["面试轮次"] != "初试" {
+		t.Errorf("A初试面试轮次应作为业务列写入: %q", u.Fields["面试轮次"])
+	}
 	if u.Fields["姓名"] != "张三" {
 		t.Errorf("A初试候选人姓名应回写: %q", u.Fields["姓名"])
 	}
-	// 面试官是人员列：不进 Fields，而是经 Persons 旁路携带已解析的 open_id 集合。
+	// 键列在更新时被跳过。
+	if _, ok := u.Fields["groupInterviewId"]; ok {
+		t.Errorf("键列不应出现在更新中: %v", u.Fields)
+	}
+	// 面试官、招聘HR 是人员列：不进 Fields，而是经 Persons 旁路携带已解析的 open_id 集合。
 	if _, ok := u.Fields["面试官"]; ok {
 		t.Errorf("面试官人员列不应进入 Fields: %v", u.Fields)
 	}
-	if ids := u.Persons["面试官"]; len(ids) != 1 || ids[0] != "ou_GZ000060" {
-		t.Errorf("A初试面试官应经 Persons 旁路写入 open_id: %v", u.Persons)
+	if _, ok := u.Fields["招聘HR"]; ok {
+		t.Errorf("招聘HR 人员列不应进入 Fields: %v", u.Fields)
+	}
+	wantA1 := map[string][]string{"面试官": {"ou_GZ000060"}, "招聘HR": {"ou_HR01"}}
+	if !reflect.DeepEqual(u.Persons, wantA1) {
+		t.Errorf("A初试人员列旁路: got %v want %v", u.Persons, wantA1)
 	}
 
 	// create：A 复试（未应约，带归档原因）、B 初试（已应约现场）。共 2 条。
 	if len(creates) != 2 {
 		t.Fatalf("expected 2 creates, got %d", len(creates))
 	}
-	byRound := map[string]lark.WriteRow{}
-	personsByRound := map[string]map[string][]string{}
+	byGroup := map[string]lark.CreateOp{}
 	for _, c := range creates {
-		key := asString(c.Fields["申请ID"]) + "/" + asString(c.Fields["面试轮次"])
-		byRound[key] = c.Fields
-		personsByRound[key] = c.Persons
+		byGroup[asString(c.Fields["申请ID"])+"/"+asString(c.Fields["groupInterviewId"])] = c
 	}
-	aFushi := byRound["123/复试"]
-	if aFushi == nil {
-		t.Fatalf("缺少 A 复试 create 行: %+v", creates)
+	aFushi, ok := byGroup["123/1002"]
+	if !ok {
+		t.Fatalf("缺少 A 复试(1002) create 行: %+v", creates)
 	}
-	if aFushi["是否应约"] != attendResultNo {
-		t.Errorf("A复试应为未应约: %q", aFushi["是否应约"])
+	if aFushi.Fields["面试轮次"] != "复试" {
+		t.Errorf("A复试面试轮次: %q", aFushi.Fields["面试轮次"])
 	}
-	if aFushi["未应约原因"] != "候选人时间冲突" {
-		t.Errorf("A复试未应约原因应取归档原因: %q", aFushi["未应约原因"])
+	if aFushi.Fields["是否应约"] != attendResultNo {
+		t.Errorf("A复试应为未应约: %q", aFushi.Fields["是否应约"])
 	}
-	bChushi := byRound["456/初试"]
-	if bChushi == nil {
-		t.Fatalf("缺少 B 初试 create 行: %+v", creates)
+	if aFushi.Fields["未应约原因"] != "候选人时间冲突" {
+		t.Errorf("A复试未应约原因应取归档原因: %q", aFushi.Fields["未应约原因"])
 	}
-	if bChushi["是否应约"] != attendResultYes {
-		t.Errorf("B初试应为已应约: %q", bChushi["是否应约"])
+	if ids := aFushi.Persons["招聘HR"]; !reflect.DeepEqual(ids, []string{"ou_HR01"}) {
+		t.Errorf("同一申请的每条面试行都应写同一招聘HR: %v", aFushi.Persons)
 	}
-	if bChushi["姓名"] != "李四" {
-		t.Errorf("B初试候选人姓名应回写: %q", bChushi["姓名"])
+	bChushi, ok := byGroup["456/2001"]
+	if !ok {
+		t.Fatalf("缺少 B 初试(2001) create 行: %+v", creates)
 	}
-	// 多面试官：两个工号解析出的 open_id 集合经 Persons 旁路写入同一多人字段。
-	if ids := personsByRound["456/初试"]["面试官"]; len(ids) != 2 || ids[0] != "ou_GZ000070" || ids[1] != "ou_GZ000071" {
-		t.Errorf("B初试多面试官应经 Persons 旁路写入 open_id 集合: %v", personsByRound["456/初试"])
+	if bChushi.Fields["是否应约"] != attendResultYes {
+		t.Errorf("B初试应为已应约: %q", bChushi.Fields["是否应约"])
+	}
+	if bChushi.Fields["姓名"] != "李四" {
+		t.Errorf("B初试候选人姓名应回写: %q", bChushi.Fields["姓名"])
+	}
+	// 多面试官：两个工号解析出的 open_id 集合经 Persons 旁路写入同一多人字段；
+	// owner.employeeId 为空时招聘HR 回退 owner.number。
+	wantB := map[string][]string{"面试官": {"ou_GZ000070", "ou_GZ000071"}, "招聘HR": {"ou_HR02"}}
+	if !reflect.DeepEqual(bChushi.Persons, wantB) {
+		t.Errorf("B初试人员列旁路: got %v want %v", bChushi.Persons, wantB)
+	}
+}
+
+// TestSyncUnarchived_SameRoundMultipleInterviewers 复现原问题：同一申请两名面试官各面一场「一面」，
+// 轮次名相同、groupInterviewId 不同。旧口径（applicationId+轮次）只会留一行、互相覆盖；
+// 新口径应各自成行、各写各的面试官。另有一条缺 groupInterviewId 的面试应被跳过。
+func TestSyncUnarchived_SameRoundMultipleInterviewers(t *testing.T) {
+	const unarchived = `{"code":200,"msg":"success","data":[
+		{"basicInfo":{"applicationId":841789506,"name":"王五","archived":false},
+		 "interviewInfo":[
+			{"groupInterviewId":46298861,"round":1,"roundName":"部门一面（中）","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"interviewerFeedbacks":[{"interviewer":{"name":"甲","employeeId":"GZ01"}}]},
+			{"groupInterviewId":46298862,"round":1,"roundName":"部门一面（中）","interviewType":"现场面试","status":"已结束","startTime":1706526000000,"interviewerFeedbacks":[{"interviewer":{"name":"乙","employeeId":"GZ02"}}]},
+			{"round":2,"roundName":"复试","interviewType":"现场面试","status":"未结束","startTime":1706608800000}
+		 ]}
+	]}`
+	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
+
+	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
+	cols := defaultTestColumns()
+	// 表内已有第一场（46298861）且与本轮一致，第二场尚未写入。
+	existingRows := map[string]existingRow{
+		compositeKey("841789506", "46298861"): {
+			recordID: "recG1",
+			fields: lark.Row{
+				"申请ID": "841789506", "groupInterviewId": "46298861", "面试轮次": "部门一面（中）",
+				"面试方式": "现场面试", "面试时间": "1706522400000", "是否应约": attendResultYes,
+				"姓名": "王五", "视频面试链接": "", "未应约原因": "",
+			},
+			personIDs: map[string][]string{"面试官": {"ou_GZ01"}},
+		},
+	}
+	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
+
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	if err != nil {
+		t.Fatalf("syncUnarchived: %v", err)
+	}
+	// 第一场冻结、不被第二场覆盖；第二场新建；复试缺 groupInterviewId 跳过。
+	if len(updates) != 0 || frozen != 1 {
+		t.Fatalf("第一场应冻结且不被第二场覆盖, got updates=%+v frozen=%d", updates, frozen)
+	}
+	if len(creates) != 1 {
+		t.Fatalf("应只新建第二场 1 行（缺 groupInterviewId 的复试跳过）, got %d: %+v", len(creates), creates)
+	}
+	c := creates[0]
+	if c.Fields["groupInterviewId"] != "46298862" || c.Fields["面试轮次"] != "部门一面（中）" {
+		t.Errorf("第二场新建行键列/轮次错误: %v", c.Fields)
+	}
+	if ids := c.Persons["面试官"]; !reflect.DeepEqual(ids, []string{"ou_GZ02"}) {
+		t.Errorf("第二场应写自己的面试官: %v", c.Persons)
+	}
+}
+
+// TestSyncUnarchived_VideoURLByInterviewID 验证视频链接按面试ID 对应：同轮次两场视频面试的
+// entities[].id 分别等于各自 groupInterviewId 时各取各的链接；第三场面试ID 对应不上时
+// 回退按 applicationId+轮次名 取链接。
+func TestSyncUnarchived_VideoURLByInterviewID(t *testing.T) {
+	const unarchived = `{"code":200,"msg":"success","data":[
+		{"basicInfo":{"applicationId":900,"name":"赵六","archived":false},
+		 "interviewInfo":[
+			{"groupInterviewId":5001,"round":1,"roundName":"一面","interviewType":"视频面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""},
+			{"groupInterviewId":5002,"round":1,"roundName":"一面","interviewType":"视频面试","status":"已结束","startTime":1706526000000,"intervieweeVideoUrl":""},
+			{"groupInterviewId":5003,"round":2,"roundName":"复试","interviewType":"视频面试","status":"已结束","startTime":1706608800000,"intervieweeVideoUrl":""}
+		 ]}
+	]}`
+	const videoResp = `{"code":0,"success":true,"msg":"成功","data":[
+		{"applicationId":900,"entities":[
+			{"id":5001,"round":1,"roundName":"一面","intervieweeVideoUrl":"https://v.example.com/5001"},
+			{"id":5002,"round":1,"roundName":"一面","intervieweeVideoUrl":"https://v.example.com/5002"},
+			{"id":7777,"round":2,"roundName":"复试","intervieweeVideoUrl":"https://v.example.com/fushi"}
+		]}
+	]}`
+	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, videoResp, nil)
+
+	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
+	cols := defaultTestColumns()
+	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver)
+	if err != nil {
+		t.Fatalf("syncUnarchived: %v", err)
+	}
+	got := map[string]any{}
+	for _, c := range creates {
+		got[asString(c.Fields["groupInterviewId"])] = c.Fields["视频面试链接"]
+	}
+	want := map[string]any{
+		"5001": "https://v.example.com/5001",
+		"5002": "https://v.example.com/5002",
+		"5003": "https://v.example.com/fushi", // 面试ID 对应不上，回退轮次名
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("视频链接: got %v want %v", got, want)
 	}
 }
 
@@ -263,7 +392,7 @@ func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
 func TestSyncUnarchived_NonVideoDoesNotCallVideoAPI(t *testing.T) {
 	const unarchived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":789,"name":"王五","archived":false},
-		 "interviewInfo":[{"round":1,"roundName":"初试","interviewType":"电话面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
+		 "interviewInfo":[{"groupInterviewId":3001,"round":1,"roundName":"初试","interviewType":"电话面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
 	]}`
 	videoCalled := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +410,7 @@ func TestSyncUnarchived_NonVideoDoesNotCallVideoAPI(t *testing.T) {
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, []string{cols.applicationID, cols.interviewRound}, map[string]int{}, testInterviewerResolver)
+	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -294,26 +423,25 @@ func TestSyncUnarchived_NonVideoDoesNotCallVideoAPI(t *testing.T) {
 }
 
 // TestSyncArchived_OnlyUpdatesAttendAndReason 验证路径二：已归档候选人仅更新是否应约+未应约原因，
-// 命中组合键才更新，无匹配行跳过，且不产生新建行。
+// 命中组合键才更新，无匹配行跳过，且不产生新建行、不写招聘HR。
 func TestSyncArchived_OnlyUpdatesAttendAndReason(t *testing.T) {
 	const archived = `{"code":200,"msg":"success","data":[
-		{"basicInfo":{"applicationId":123,"name":"张三","archived":true,"archiveReasons":{"name":"候选人放弃"}},
+		{"basicInfo":{"applicationId":123,"name":"张三","archived":true,"archiveReasons":{"name":"候选人放弃"},"owner":{"employeeId":"HR01"}},
 		 "interviewInfo":[
-			{"round":1,"roundName":"初试","interviewType":"视频面试","status":"已取消","startTime":1706522400000,"intervieweeVideoUrl":""},
-			{"round":2,"roundName":"终试","interviewType":"现场面试","status":"已结束","startTime":1706608800000,"intervieweeVideoUrl":""}
+			{"groupInterviewId":1001,"round":1,"roundName":"初试","interviewType":"视频面试","status":"已取消","startTime":1706522400000,"intervieweeVideoUrl":""},
+			{"groupInterviewId":1003,"round":2,"roundName":"终试","interviewType":"现场面试","status":"已结束","startTime":1706608800000,"intervieweeVideoUrl":""}
 		 ]}
 	]}`
 	mc := mokaEhrServer(t, `{"code":200,"msg":"success","data":[]}`, archived, `{"code":0,"data":[]}`, nil)
 
 	cfg := &config.Config{InterviewStageID: 105021}
 	cols := defaultTestColumns()
-	keyCols := []string{cols.applicationID, cols.interviewRound}
-	// 只有初试有匹配行（业务列为空，故变更列纳入更新）；终试无匹配行应跳过、不新建。
+	// 只有初试（1001）有匹配行；终试（1003）无匹配行应跳过、不新建。
 	existingRows := map[string]existingRow{
-		compositeKey("123", "初试"): {recordID: "recArch1", fields: lark.Row{"申请ID": "123", "面试轮次": "初试"}},
+		compositeKey("123", "1001"): {recordID: "recArch1", fields: lark.Row{"申请ID": "123", "groupInterviewId": "1001", "面试轮次": "初试"}},
 	}
 
-	updates, _, err := syncArchived(context.Background(), cfg, mc, existingRows, cols, keyCols, map[string]int{})
+	updates, _, err := syncArchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), map[string]int{})
 	if err != nil {
 		t.Fatalf("syncArchived: %v", err)
 	}
@@ -330,38 +458,45 @@ func TestSyncArchived_OnlyUpdatesAttendAndReason(t *testing.T) {
 	if u.Fields["未应约原因"] != "候选人放弃" {
 		t.Errorf("未应约原因应取归档原因对象的 name: %q", u.Fields["未应约原因"])
 	}
-	// 路径二不应写入面试方式/时间/视频链接列。
+	// 路径二不应写入面试方式/视频链接列，也不写人员列。
 	if _, ok := u.Fields["面试方式"]; ok {
 		t.Errorf("路径二不应更新面试方式列: %+v", u.Fields)
 	}
 	if _, ok := u.Fields["视频面试链接"]; ok {
 		t.Errorf("路径二不应更新视频面试链接列: %+v", u.Fields)
 	}
+	if len(u.Persons) != 0 {
+		t.Errorf("路径二不应写人员列: %v", u.Persons)
+	}
 }
 
-// TestSyncUnarchived_NoChangeFreezes 验证路径一命中现有行且全部列（含日期、姓名、是否应约、
-// 视频链接、未应约原因）经比对均相等时冻结，不产出更新。
+// TestSyncUnarchived_NoChangeFreezes 验证路径一命中现有行且全部列（含日期、姓名、轮次、是否应约、
+// 视频链接、未应约原因、招聘HR）经比对均相等时冻结，不产出更新。
 func TestSyncUnarchived_NoChangeFreezes(t *testing.T) {
 	const unarchived = `{"code":200,"msg":"success","data":[
-		{"basicInfo":{"applicationId":456,"name":"李四","archived":false},
-		 "interviewInfo":[{"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
+		{"basicInfo":{"applicationId":456,"name":"李四","archived":false,"owner":{"employeeId":"HR02"}},
+		 "interviewInfo":[{"groupInterviewId":2001,"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
 	]}`
 	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	keyCols := []string{cols.applicationID, cols.interviewRound}
-	// 现有行与本轮 desired 完全一致：面试时间以科学计数法回读（飞书数字型日期）。
+	// 现有行与本轮 desired 完全一致：面试时间以科学计数法回读（飞书数字型日期），
+	// groupInterviewId 以科学计数法回读（飞书数字列）。
 	existingRows := map[string]existingRow{
-		compositeKey("456", "初试"): {recordID: "recB1", fields: lark.Row{
-			"申请ID": "456", "面试轮次": "初试", "面试方式": "现场面试",
-			"面试时间": "1.7065224e+12", "是否应约": attendResultYes, "姓名": "李四",
-			"视频面试链接": "", "未应约原因": "",
-		}},
+		compositeKey("456", "2.001e+03"): {
+			recordID: "recB1",
+			fields: lark.Row{
+				"申请ID": "456", "groupInterviewId": "2.001e+03", "面试轮次": "初试", "面试方式": "现场面试",
+				"面试时间": "1.7065224e+12", "是否应约": attendResultYes, "姓名": "李四",
+				"视频面试链接": "", "未应约原因": "",
+			},
+			personIDs: map[string][]string{"招聘HR": {"ou_HR02"}},
+		},
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, keyCols, fieldTypes, testInterviewerResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -370,29 +505,66 @@ func TestSyncUnarchived_NoChangeFreezes(t *testing.T) {
 	}
 }
 
-// TestSyncUnarchived_ClearsUnattendReasonOnAttend 验证轮次由未应约转已应约时未应约原因被
-// 无条件写为空串（显式清列），作为差异列纳入更新。
-func TestSyncUnarchived_ClearsUnattendReasonOnAttend(t *testing.T) {
+// TestSyncUnarchived_RecruitHRChangeUpdates 验证招聘HR 变更（归属人换人）时只产出招聘HR 人员列更新。
+func TestSyncUnarchived_RecruitHRChangeUpdates(t *testing.T) {
 	const unarchived = `{"code":200,"msg":"success","data":[
-		{"basicInfo":{"applicationId":456,"name":"李四","archived":false},
-		 "interviewInfo":[{"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
+		{"basicInfo":{"applicationId":456,"name":"李四","archived":false,"owner":{"employeeId":"HR03"}},
+		 "interviewInfo":[{"groupInterviewId":2001,"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
 	]}`
 	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	keyCols := []string{cols.applicationID, cols.interviewRound}
+	existingRows := map[string]existingRow{
+		compositeKey("456", "2001"): {
+			recordID: "recB1",
+			fields: lark.Row{
+				"申请ID": "456", "groupInterviewId": "2001", "面试轮次": "初试", "面试方式": "现场面试",
+				"面试时间": "1706522400000", "是否应约": attendResultYes, "姓名": "李四",
+				"视频面试链接": "", "未应约原因": "",
+			},
+			personIDs: map[string][]string{"招聘HR": {"ou_HR02"}},
+		},
+	}
+	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
+
+	_, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	if err != nil {
+		t.Fatalf("syncUnarchived: %v", err)
+	}
+	if len(updates) != 1 {
+		t.Fatalf("招聘HR 变更应产出 1 条更新, got %d", len(updates))
+	}
+	if len(updates[0].Fields) != 0 {
+		t.Errorf("文本列无变化, Fields 应为空: %v", updates[0].Fields)
+	}
+	if want := map[string][]string{"招聘HR": {"ou_HR03"}}; !reflect.DeepEqual(updates[0].Persons, want) {
+		t.Errorf("应只更新招聘HR 人员列: got %v want %v", updates[0].Persons, want)
+	}
+}
+
+// TestSyncUnarchived_ClearsUnattendReasonOnAttend 验证由未应约转已应约时未应约原因被
+// 无条件写为空串（显式清列），作为差异列纳入更新。
+func TestSyncUnarchived_ClearsUnattendReasonOnAttend(t *testing.T) {
+	const unarchived = `{"code":200,"msg":"success","data":[
+		{"basicInfo":{"applicationId":456,"name":"李四","archived":false},
+		 "interviewInfo":[{"groupInterviewId":2001,"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
+	]}`
+	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
+
+	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
+	cols := defaultTestColumns()
 	// 现有行除未应约原因残留旧值外其余均一致 → 唯一差异列应为未应约原因（清空）。
 	existingRows := map[string]existingRow{
-		compositeKey("456", "初试"): {recordID: "recB1", fields: lark.Row{
-			"申请ID": "456", "面试轮次": "初试", "面试方式": "现场面试",
+		compositeKey("456", "2001"): {recordID: "recB1", fields: lark.Row{
+			"申请ID": "456", "groupInterviewId": "2001", "面试轮次": "初试", "面试方式": "现场面试",
 			"面试时间": "1706522400000", "是否应约": attendResultYes, "姓名": "李四",
 			"视频面试链接": "", "未应约原因": "候选人放弃",
 		}},
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	_, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, keyCols, fieldTypes, testInterviewerResolver)
+	_, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -412,19 +584,18 @@ func TestSyncUnarchived_ClearsUnattendReasonOnAttend(t *testing.T) {
 func TestSyncUnarchived_InterviewerSetEquivalentFreezes(t *testing.T) {
 	const unarchived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":456,"name":"李四","archived":false},
-		 "interviewInfo":[{"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"甲","employeeId":"GZ70"}},{"interviewer":{"name":"乙","employeeId":"GZ71"}}]}]}
+		 "interviewInfo":[{"groupInterviewId":2001,"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":"","interviewerFeedbacks":[{"interviewer":{"name":"甲","employeeId":"GZ70"}},{"interviewer":{"name":"乙","employeeId":"GZ71"}}]}]}
 	]}`
 	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	keyCols := []string{cols.applicationID, cols.interviewRound}
 	// 现有行业务列全一致，人员列回读 open_id 集合与本轮期望等价（顺序相反）。
 	existingRows := map[string]existingRow{
-		compositeKey("456", "初试"): {
+		compositeKey("456", "2001"): {
 			recordID: "recB1",
 			fields: lark.Row{
-				"申请ID": "456", "面试轮次": "初试", "面试方式": "现场面试",
+				"申请ID": "456", "groupInterviewId": "2001", "面试轮次": "初试", "面试方式": "现场面试",
 				"面试时间": "1706522400000", "是否应约": attendResultYes, "姓名": "李四",
 				"视频面试链接": "", "未应约原因": "",
 			},
@@ -433,7 +604,7 @@ func TestSyncUnarchived_InterviewerSetEquivalentFreezes(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, keyCols, fieldTypes, testInterviewerResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -446,21 +617,20 @@ func TestSyncUnarchived_InterviewerSetEquivalentFreezes(t *testing.T) {
 func TestSyncArchived_FreezesWhenNoChange(t *testing.T) {
 	const archived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":123,"name":"张三","archived":true,"archiveReasons":{"name":"候选人放弃"}},
-		 "interviewInfo":[{"round":1,"roundName":"初试","interviewType":"视频面试","status":"已取消","startTime":1706522400000,"intervieweeVideoUrl":""}]}
+		 "interviewInfo":[{"groupInterviewId":1001,"round":1,"roundName":"初试","interviewType":"视频面试","status":"已取消","startTime":1706522400000,"intervieweeVideoUrl":""}]}
 	]}`
 	mc := mokaEhrServer(t, `{"code":200,"msg":"success","data":[]}`, archived, `{"code":0,"data":[]}`, nil)
 
 	cfg := &config.Config{InterviewStageID: 105021}
 	cols := defaultTestColumns()
-	keyCols := []string{cols.applicationID, cols.interviewRound}
 	// 现有行是否应约/未应约原因已与本轮一致 → 冻结。
 	existingRows := map[string]existingRow{
-		compositeKey("123", "初试"): {recordID: "recArch1", fields: lark.Row{
-			"申请ID": "123", "面试轮次": "初试", "是否应约": attendResultNo, "未应约原因": "候选人放弃",
+		compositeKey("123", "1001"): {recordID: "recArch1", fields: lark.Row{
+			"申请ID": "123", "groupInterviewId": "1001", "是否应约": attendResultNo, "未应约原因": "候选人放弃",
 		}},
 	}
 
-	updates, frozen, err := syncArchived(context.Background(), cfg, mc, existingRows, cols, keyCols, map[string]int{})
+	updates, frozen, err := syncArchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), map[string]int{})
 	if err != nil {
 		t.Fatalf("syncArchived: %v", err)
 	}
@@ -469,74 +639,59 @@ func TestSyncArchived_FreezesWhenNoChange(t *testing.T) {
 	}
 }
 
-// TestRunInterviewSync_MissingKeyColumns 验证 field_mapping 缺少 applicationId/轮次列时报错。
+// TestRunInterviewSync_MissingKeyColumns 验证 field_mapping 缺少组合键列时报错：
+// 默认映射被显式置空 group_interview_id 时同样拦截。
 func TestRunInterviewSync_MissingKeyColumns(t *testing.T) {
-	cfg := &config.Config{
-		InterviewStageID: 105021,
-		FieldMapping:     map[string]string{"name": "候选人"}, // 缺 applicationId / interview_round
+	cases := map[string]map[string]string{
+		"缺全部键列":                {"name": "候选人"},
+		"缺 group_interview_id": {config.FieldKeyApplicationID: "applicationId", config.FieldKeyInterviewRound: "面试轮次"},
 	}
-	err := RunInterviewSync(context.Background(), cfg, nil)
-	if err == nil {
-		t.Fatal("缺少组合键列应返回 error")
-	}
-	if !strings.Contains(err.Error(), "applicationId") {
-		t.Fatalf("error 应提示缺少组合键列: %v", err)
+	for name, mapping := range cases {
+		cfg := &config.Config{InterviewStageID: 105021, FieldMapping: mapping}
+		err := RunInterviewSync(context.Background(), cfg, nil)
+		if err == nil {
+			t.Fatalf("%s: 缺少组合键列应返回 error", name)
+		}
+		if !strings.Contains(err.Error(), "group_interview_id") {
+			t.Fatalf("%s: error 应提示缺少组合键列: %v", name, err)
+		}
 	}
 }
 
-// TestBuildInterviewerPersons 验证面试官人员列旁路的构造：多工号经 empcap 复数版解析为
-// 去重 open_id 集合后写入 Persons 旁路（人员列不进 Row）；未配置列/无工号/解析器缺失/
-// 解析不到 open_id 时返回 nil（该列本轮跳过，不阻断其余列写入）。
-func TestBuildInterviewerPersons(t *testing.T) {
-	// 替身解析器：GZ000070→[o70]，GZ000071→[o71a,o71b]，重复工号与同人多身份应被去重。
-	resolve := func(employeeNos []string) []string {
-		seen := make(map[string]struct{})
-		var ids []string
-		for _, no := range employeeNos {
-			var got []string
-			switch no {
-			case "GZ000070":
-				got = []string{"o70"}
-			case "GZ000071":
-				got = []string{"o71a", "o71b"}
-			case "GZ000060":
-				got = []string{"o71a"} // 与 GZ000071 命中同一 open_id，应被去重
-			}
-			for _, id := range got {
-				if _, dup := seen[id]; dup {
-					continue
-				}
-				seen[id] = struct{}{}
-				ids = append(ids, id)
-			}
-		}
-		return ids
+// TestResolveEmployeeNos 验证工号解析的降级：无工号或解析器缺失时返回 nil，不调用解析器。
+func TestResolveEmployeeNos(t *testing.T) {
+	if got := resolveEmployeeNos([]string{"GZ01"}, testOpenIDResolver); !reflect.DeepEqual(got, []string{"ou_GZ01"}) {
+		t.Fatalf("应解析为 open_id: %v", got)
+	}
+	if got := resolveEmployeeNos(nil, testOpenIDResolver); got != nil {
+		t.Errorf("无工号应返回 nil: %v", got)
+	}
+	if got := resolveEmployeeNos([]string{"GZ01"}, nil); got != nil {
+		t.Errorf("解析器缺失应返回 nil: %v", got)
+	}
+}
+
+// TestBuildRowPersons 验证一行人员列旁路的组装：面试官、招聘HR 各自写入；列未配置或
+// open_id 为空的列跳过（不阻断其余列）；全部跳过时返回 nil。
+func TestBuildRowPersons(t *testing.T) {
+	cols := defaultTestColumns()
+	got := buildRowPersons(cols, []string{"o1", "o2"}, []string{"h1"})
+	if want := map[string][]string{"面试官": {"o1", "o2"}, "招聘HR": {"h1"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("两列都应写入: got %v want %v", got, want)
 	}
 
-	// 多面试官：合并去重后写入 Persons 旁路。
-	got := buildInterviewerPersons("面试官", []string{"GZ000070", "GZ000071", "GZ000060"}, resolve)
-	want := []string{"o70", "o71a", "o71b"}
-	ids, ok := got["面试官"]
-	if !ok || len(ids) != len(want) {
-		t.Fatalf("面试官列应写入去重后的 open_id 集合, got %v want %v", got, want)
+	// 招聘HR 解析不到时只写面试官。
+	if got := buildRowPersons(cols, []string{"o1"}, nil); !reflect.DeepEqual(got, map[string][]string{"面试官": {"o1"}}) {
+		t.Errorf("招聘HR 为空应只写面试官: %v", got)
 	}
-	for i := range want {
-		if ids[i] != want[i] {
-			t.Fatalf("open_id 顺序/去重: got %v want %v", ids, want)
-		}
+	// 招聘HR 列未配置时不写该列。
+	noHR := cols
+	noHR.recruitHR = ""
+	if got := buildRowPersons(noHR, nil, []string{"h1"}); got != nil {
+		t.Errorf("招聘HR 列未配置且无面试官应返回 nil: %v", got)
 	}
-
-	// 降级路径：列未配置、无工号、解析器缺失、解析不到 open_id 均返回 nil（跳过该列）。
-	if p := buildInterviewerPersons("", []string{"GZ000070"}, resolve); p != nil {
-		t.Errorf("列未配置应返回 nil: %v", p)
-	}
-	if p := buildInterviewerPersons("面试官", nil, resolve); p != nil {
-		t.Errorf("无工号应返回 nil: %v", p)
-	}
-	if p := buildInterviewerPersons("面试官", []string{"GZ000070"}, nil); p != nil {
-		t.Errorf("解析器缺失应返回 nil: %v", p)
-	}
-	if p := buildInterviewerPersons("面试官", []string{"GZ000999"}, resolve); p != nil {
-		t.Errorf("解析不到 open_id 应返回 nil: %v", p)
+	// 全部为空返回 nil。
+	if got := buildRowPersons(cols, nil, nil); got != nil {
+		t.Errorf("全部为空应返回 nil: %v", got)
 	}
 }
