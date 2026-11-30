@@ -63,12 +63,11 @@ was then".
 
 | Writer | Coverage |
 |---|---|
-| `empcap.EmpAuth()` (`linapro-employee-core`) | Employee endpoints of both `linapro-employee-core` and `linapro-eval-360`; it is the same function |
+| `empcap.EmpAuth()` (`linapro-employee-core`) | Employee endpoints of `linapro-employee-core`, `linapro-eval-360` and `linapro-attend`; it is the same function |
 | `Login` controller of `linapro-employee-core` | Written on successful login. Failures do not write: we genuinely do not know who it was |
 
-`linapro-lark-push` is not recorded and therefore not wired. `linapro-attend-poc` is throwaway
-verification code that will be deleted and is not wired; a future real attendance plugin authenticates
-through `empcap.EmpAuth()` and is covered automatically.
+`linapro-lark-push` is not recorded and therefore not wired; any other plugin that authenticates its
+employee endpoints through `empcap.EmpAuth()` is covered automatically.
 
 ### Wiring a new plugin
 

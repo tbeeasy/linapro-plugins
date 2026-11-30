@@ -79,7 +79,7 @@ plugin:
           secret_key: "xxx"
           name: "360 Assessment (Horgos)"
           identity_app_id: cli_xxx # the same company's app_id in employee-core lark_apps
-      linapro-attend-poc:          # exception: attendance sends via the sign-in app itself (the attendance bot)
+      linapro-attend:              # exception: attendance sends via the sign-in app itself (the attendance bot)
         - app_id: cli_xxx
           secret_key: "same as cli_xxx in lark_apps"
           name: "Attendance (Horgos)"

@@ -291,7 +291,7 @@ func TestStatus(t *testing.T) {
 			map[string]any{"app_id": "cli_push_bad", "secret_key": "pb", "name": "B", "identity_app_id": "cli_a"},
 		},
 		// 另一分组复用同一个推送应用：合法，自检按分组各列一条。
-		"linapro-attend-poc": []any{
+		"linapro-attend": []any{
 			map[string]any{"app_id": "cli_push_a", "secret_key": "pa", "name": "A", "identity_app_id": "cli_a"},
 		},
 	})
@@ -312,9 +312,9 @@ func TestStatus(t *testing.T) {
 	if len(report.PushApps) != 3 {
 		t.Fatalf("应按「分组 × 推送应用」报告 3 条, got %d", len(report.PushApps))
 	}
-	// 排序：分组名优先（linapro-attend-poc < linapro-eval-360），组内按 App ID。
+	// 排序：分组名优先（linapro-attend < linapro-eval-360），组内按 App ID。
 	first := report.PushApps[0]
-	if first.Group != "linapro-attend-poc" || first.AppID != "cli_push_a" {
+	if first.Group != "linapro-attend" || first.AppID != "cli_push_a" {
 		t.Fatalf("排序或分组标注不符: %+v", first)
 	}
 	second := report.PushApps[1]

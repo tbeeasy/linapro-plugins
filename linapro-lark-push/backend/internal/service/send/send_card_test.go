@@ -205,7 +205,7 @@ func TestListPushApps_ConfigInvalid(t *testing.T) {
 func TestListPushApps_ByGroup(t *testing.T) {
 	svc, _ := newService(t, multiGroupConfig(), nil, nil)
 
-	apps, err := svc.ListPushApps(context.Background(), "linapro-attend-poc")
+	apps, err := svc.ListPushApps(context.Background(), "linapro-attend")
 	if err != nil {
 		t.Fatalf("ListPushApps: %v", err)
 	}

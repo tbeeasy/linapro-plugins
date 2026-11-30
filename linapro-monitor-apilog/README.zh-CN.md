@@ -54,11 +54,10 @@
 
 | 写入点 | 覆盖范围 |
 |---|---|
-| `empcap.EmpAuth()`（`linapro-employee-core`） | `linapro-employee-core` 与 `linapro-eval-360` 的员工端，是同一个函数 |
+| `empcap.EmpAuth()`（`linapro-employee-core`） | `linapro-employee-core`、`linapro-eval-360` 与 `linapro-attend` 的员工端，是同一个函数 |
 | `linapro-employee-core` 的登录控制器 `Login` | 登录成功时写入。登录失败不写：此时确实不知道是谁 |
 
-`linapro-lark-push` 默认不被记录，因此不接入。`linapro-attend-poc` 是将被删除的最小验证代码，不接入；
-未来的真实考勤插件经 `empcap.EmpAuth()` 鉴权，自动覆盖。
+`linapro-lark-push` 默认不被记录，因此不接入；其余经 `empcap.EmpAuth()` 鉴权的插件自动覆盖。
 
 ### 新插件如何接入
 

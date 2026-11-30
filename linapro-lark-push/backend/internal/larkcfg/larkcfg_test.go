@@ -46,7 +46,7 @@ func TestLoad_ParsesGroups(t *testing.T) {
 			map[string]any{"app_id": "cli_push_a", "secret_key": "pa", "name": "系统通知(霍尔果斯)", "identity_app_id": "cli_a"},
 			map[string]any{"app_id": "cli_push_b", "secret_key": "pb", "name": "系统通知(星嘉)", "identity_app_id": "cli_b"},
 		},
-		"linapro-attend-poc": []any{
+		"linapro-attend": []any{
 			map[string]any{"app_id": "cli_push_c", "secret_key": "pc", "name": "考勤助手", "identity_app_id": "cli_a"},
 		},
 	}}
@@ -60,7 +60,7 @@ func TestLoad_ParsesGroups(t *testing.T) {
 	if ConfigKey != "plugin.linapro-lark-push.push_groups" {
 		t.Fatalf("推送配置必须是本插件私有键，实际 %q", ConfigKey)
 	}
-	if len(got) != 2 || len(got["linapro-eval-360"]) != 2 || len(got["linapro-attend-poc"]) != 1 {
+	if len(got) != 2 || len(got["linapro-eval-360"]) != 2 || len(got["linapro-attend"]) != 1 {
 		t.Fatalf("分组解析不符: %+v", got)
 	}
 	app := got["linapro-eval-360"][1]
@@ -73,7 +73,7 @@ func TestLoad_ParsesGroups(t *testing.T) {
 func TestLoad_GroupNameTrimmedAndNullValue(t *testing.T) {
 	got, err := Load(context.Background(), &fakeGetter{value: map[any]any{
 		" linapro-eval-360 ": []any{map[string]any{"app_id": "cli_push_a"}},
-		"linapro-attend-poc": nil,
+		"linapro-attend": nil,
 	}})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -81,7 +81,7 @@ func TestLoad_GroupNameTrimmedAndNullValue(t *testing.T) {
 	if len(got["linapro-eval-360"]) != 1 {
 		t.Fatalf("分组名应去首尾空白: %+v", got)
 	}
-	if apps, ok := got["linapro-attend-poc"]; !ok || len(apps) != 0 {
+	if apps, ok := got["linapro-attend"]; !ok || len(apps) != 0 {
 		t.Fatalf("空值分组应解析为空清单: %+v", got)
 	}
 }

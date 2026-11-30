@@ -74,10 +74,10 @@ func TestExcludeRouteOwnersHonorsExplicitEmptyList(t *testing.T) {
 // TestExcludeRouteOwnersUsesExplicitList 锁定：显式列表照写执行。
 func TestExcludeRouteOwnersUsesExplicitList(t *testing.T) {
 	svc := &serviceImpl{hostConfig: &fakeHostConfig{
-		values: map[string]any{configKeyExcludeRouteOwners: []any{"linapro-attend-poc"}},
+		values: map[string]any{configKeyExcludeRouteOwners: []any{"linapro-attend"}},
 	}}
 
-	if !svc.isExcludedRouteOwner(context.Background(), "linapro-attend-poc") {
+	if !svc.isExcludedRouteOwner(context.Background(), "linapro-attend") {
 		t.Fatal("显式列表中的插件应被排除")
 	}
 	if svc.isExcludedRouteOwner(context.Background(), "linapro-lark-push") {

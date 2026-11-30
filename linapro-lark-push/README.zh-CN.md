@@ -58,7 +58,7 @@ plugin:
           secret_key: "xxx"
           name: "360测评助手(霍尔果斯)"
           identity_app_id: cli_xxx   # 填 employee-core lark_apps 里同企业的 app_id
-      linapro-attend-poc:        # 考勤例外：直接用登录应用（即考勤机器人）本身发送
+      linapro-attend:            # 考勤例外：直接用登录应用（即考勤机器人）本身发送
         - app_id: cli_xxx
           secret_key: "与 lark_apps 中 cli_xxx 相同"
           name: "考勤(霍尔果斯)"

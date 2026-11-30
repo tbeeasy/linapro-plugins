@@ -370,7 +370,7 @@ func TestSendText_IndexError(t *testing.T) {
 }
 
 // multiGroupConfig 返回两个分组的配置：testGroup 两企业各一个推送应用，
-// linapro-attend-poc 只有企业 A 的考勤推送应用 cli_push_c。
+// linapro-attend 只有企业 A 的考勤推送应用 cli_push_c。
 
 func TestSendText_OnlyRequestGroupApps(t *testing.T) {
 	idx := map[string]empcap.LarkUserIDIndex{
@@ -380,7 +380,7 @@ func TestSendText_OnlyRequestGroupApps(t *testing.T) {
 	svc, calls := newService(t, multiGroupConfig(), idx, nil)
 
 	res, err := svc.SendText(context.Background(), larkpushcap.SendTextRequest{
-		Group:      "linapro-attend-poc",
+		Group:      "linapro-attend",
 		Recipients: []larkpushcap.Recipient{{EmployeeNo: "E1001"}},
 		Text:       "今日未打卡",
 	})
@@ -442,7 +442,7 @@ func TestSendText_OtherGroupInvalidDoesNotBlock(t *testing.T) {
 		testGroup: []any{
 			map[string]any{"app_id": "cli_push_a", "secret_key": "pa", "identity_app_id": "cli_a"},
 		},
-		"linapro-attend-poc": []any{
+		"linapro-attend": []any{
 			map[string]any{"app_id": "cli_push_c", "secret_key": "", "identity_app_id": "cli_a"},
 		},
 	})
@@ -450,7 +450,7 @@ func TestSendText_OtherGroupInvalidDoesNotBlock(t *testing.T) {
 	svc, calls := newService(t, cfg, idx, nil)
 
 	if _, err := svc.SendText(context.Background(), larkpushcap.SendTextRequest{
-		Group: "linapro-attend-poc", Recipients: []larkpushcap.Recipient{{EmployeeNo: "E1"}}, Text: "hi",
+		Group: "linapro-attend", Recipients: []larkpushcap.Recipient{{EmployeeNo: "E1"}}, Text: "hi",
 	}); !bizerr.Is(err, larkpushcode.CodeConfigInvalid) {
 		t.Fatalf("非法分组应返回 CodeConfigInvalid, got %v", err)
 	}
@@ -471,12 +471,12 @@ func TestSendText_SameAppAcrossGroups(t *testing.T) {
 	shared := map[string]any{"app_id": "cli_push_a", "secret_key": "pa", "identity_app_id": "cli_a"}
 	cfg := groupsConfig(map[string]any{
 		testGroup:            []any{shared},
-		"linapro-attend-poc": []any{shared},
+		"linapro-attend": []any{shared},
 	})
 	idx := map[string]empcap.LarkUserIDIndex{"cli_a": {ByEmployeeNo: map[string]string{"E1": "u1"}}}
 	svc, calls := newService(t, cfg, idx, nil)
 
-	for _, group := range []string{testGroup, "linapro-attend-poc"} {
+	for _, group := range []string{testGroup, "linapro-attend"} {
 		res, err := svc.SendText(context.Background(), larkpushcap.SendTextRequest{
 			Group: group, Recipients: []larkpushcap.Recipient{{EmployeeNo: "E1"}}, Text: "hi",
 		})
@@ -647,7 +647,7 @@ func multiGroupConfig() map[string]any {
 			map[string]any{"app_id": "cli_push_a", "secret_key": "pa", "name": "360测评(霍尔果斯)", "identity_app_id": "cli_a"},
 			map[string]any{"app_id": "cli_push_b", "secret_key": "pb", "name": "360测评(星嘉)", "identity_app_id": "cli_b"},
 		},
-		"linapro-attend-poc": []any{
+		"linapro-attend": []any{
 			map[string]any{"app_id": "cli_push_c", "secret_key": "pc", "name": "考勤助手(霍尔果斯)", "identity_app_id": "cli_a"},
 		},
 	})
