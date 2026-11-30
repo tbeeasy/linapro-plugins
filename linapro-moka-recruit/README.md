@@ -36,6 +36,20 @@ called through `PostJSON`, `GetJSON` or `PutQuery` with its full path.
 - **Stages** (`stage.go`) — `GetStagesList`.
 - **Reports** (`report.go`) — `GetReportData` with `ReportHeader` / `ReportData`.
 
+## Application projections
+
+The library only deserializes and projects Moka responses. Joining, display
+formatting and business filtering belong to the caller.
+
+| Method / type | Contract |
+|---------------|----------|
+| `EhrApplication.BasicInfo` | `basicInfo` identity, contact, education, source, stage and archive fields |
+| `ApplicationBasicInfo.SourceType` | `basicInfo.sourceType` raw value (documented as an integer, also accepted as a string); read through `SourceType.String()`. Empty when the field is missing or `null`. Mapping it to display text is left to the caller |
+| `EhrApplication.JobInfo` | `jobInfo.title` and `jobInfo.jobRanksInfo[]` (`Name`, `Type`, `Level`); zero value when `jobInfo` is missing or `null` |
+| `JobRank.Level` | Documented as string, observed as number; both forms are read as a string through `Level.String()` |
+| `JobInfo.RankNames()` | Non-empty rank names, de-duplicated in order; `nil` when there are none. Joining is left to the caller |
+| `GetHandleResult(ctx, applicationIDs, stageIDs)` | `applicationIDs` maps to the required `applicationIdList`; an empty list returns an empty slice without a request. `stageIDs` maps to the optional `stageIdList` stage filter and the key is omitted when it is empty. Stage filtering is done by Moka, not locally |
+
 ## Usage
 
 ```go

@@ -1,4 +1,4 @@
-// config_test.go 验证配置层的 sys_config 解析行为，重点覆盖 FB-6 三表分离：
+// config_test.go 验证配置层的 sys_config 解析与定时任务开关读取行为，sys_config 部分重点覆盖 FB-6 三表分离：
 //   - 面试表 / 报表表 table id 单独配置时各自生效；
 //   - 二者未配置时回退到候选人决策表 table id（candidate_bitable_table_id），保持单表兼容；
 //   - 候选人决策表 table id 始终来自 candidate_bitable_table_id。
@@ -13,6 +13,7 @@ import (
 
 	"github.com/gogf/gf/v2/container/gvar"
 
+	"lina-core/pkg/plugin/capability"
 	"lina-core/pkg/plugin/capability/capmodel"
 	"lina-core/pkg/plugin/capability/hostconfigcap"
 )
@@ -66,10 +67,11 @@ func (f *fakeSysConfig) EnsureVisible(context.Context, []hostconfigcap.SysConfig
 	return nil
 }
 
-// fakeHostConfig 是 hostconfigcap.Service 的最小替身，静态读取返回默认值，
+// fakeHostConfig 是 hostconfigcap.Service 的最小替身，静态读取返回默认值（Bool 优先取 bools 预置值），
 // SysConfig() 返回预置的 fakeSysConfig，供 loadSysConfig 消费。
 type fakeHostConfig struct {
-	sc *fakeSysConfig
+	sc    *fakeSysConfig
+	bools map[string]bool
 }
 
 func (f *fakeHostConfig) Get(_ context.Context, _ string, defaultValue any) (*gvar.Var, error) {
@@ -79,7 +81,10 @@ func (f *fakeHostConfig) Exists(context.Context, string) (bool, error) { return 
 func (f *fakeHostConfig) String(_ context.Context, _ string, defaultValue string) (string, error) {
 	return defaultValue, nil
 }
-func (f *fakeHostConfig) Bool(_ context.Context, _ string, defaultValue bool) (bool, error) {
+func (f *fakeHostConfig) Bool(_ context.Context, key string, defaultValue bool) (bool, error) {
+	if v, ok := f.bools[key]; ok {
+		return v, nil
+	}
 	return defaultValue, nil
 }
 func (f *fakeHostConfig) Int(_ context.Context, _ string, defaultValue int) (int, error) {
@@ -153,7 +158,7 @@ func TestLoadSysConfig_PartialTableIDOverride(t *testing.T) {
 
 // TestLoadSysConfig_FieldMappingMerge 验证 sys_config field_mapping 是覆盖式合并而非整体替换：
 // 运营只配了需求1 的候选人列（覆盖 name、新增自定义键）时，需求2 的组合键列
-// （applicationId/interview_round）仍保留 defaultFieldMapping 的默认值，
+// （applicationId/group_interview_id）仍保留 defaultFieldMapping 的默认值，
 // 避免面试同步因缺列在守卫处提前返回。
 func TestLoadSysConfig_FieldMappingMerge(t *testing.T) {
 	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{
@@ -174,8 +179,8 @@ func TestLoadSysConfig_FieldMappingMerge(t *testing.T) {
 	if got := cfg.FieldMapping[FieldKeyApplicationID]; got != defaultFieldMapping[FieldKeyApplicationID] {
 		t.Fatalf("applicationId 列应保留默认值: got=%q want=%q", got, defaultFieldMapping[FieldKeyApplicationID])
 	}
-	if got := cfg.FieldMapping[FieldKeyInterviewRound]; got != defaultFieldMapping[FieldKeyInterviewRound] {
-		t.Fatalf("interview_round 列应保留默认值: got=%q want=%q", got, defaultFieldMapping[FieldKeyInterviewRound])
+	if got := cfg.FieldMapping[FieldKeyGroupInterviewID]; got != defaultFieldMapping[FieldKeyGroupInterviewID] {
+		t.Fatalf("group_interview_id 列应保留默认值: got=%q want=%q", got, defaultFieldMapping[FieldKeyGroupInterviewID])
 	}
 }
 
@@ -207,7 +212,7 @@ func TestLoadSysConfig_FieldMappingDefaultNotMutated(t *testing.T) {
 
 // TestLoadSysConfig_ReportFieldMappingMerge 验证 FB-12：需求3 报表列映射从独立 sys_config 键
 // report_field_mapping 覆盖式合并。key 为 Moka 报表列标题（源）、value 为飞书目标列名；
-// 运营只改一列（覆盖「最终总分」的目标列名）时，其余列（申请/候选人/匹配度定级备份）保留默认映射。
+// 运营只改一列（覆盖「最终总分」的目标列名）时，其余列（申请/匹配度等级-初）保留默认映射。
 func TestLoadSysConfig_ReportFieldMappingMerge(t *testing.T) {
 	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{
 		keyReportFieldMapping: `{"最终总分":"综合评分","自定义源列":"自定义目标列"}`,
@@ -227,73 +232,146 @@ func TestLoadSysConfig_ReportFieldMappingMerge(t *testing.T) {
 	if got := cfg.ReportFieldMapping[ReportSourceApplicationTitle]; got != defaultReportFieldMapping[ReportSourceApplicationTitle] {
 		t.Fatalf("「申请」列应保留默认值: got=%q want=%q", got, defaultReportFieldMapping[ReportSourceApplicationTitle])
 	}
-	if got := cfg.ReportFieldMapping["候选人"]; got != defaultReportFieldMapping["候选人"] {
-		t.Fatalf("「候选人」列应保留默认值: got=%q want=%q", got, defaultReportFieldMapping["候选人"])
+	if got := cfg.ReportFieldMapping["匹配度等级-初"]; got != defaultReportFieldMapping["匹配度等级-初"] {
+		t.Fatalf("「匹配度等级-初」列应保留默认值: got=%q want=%q", got, defaultReportFieldMapping["匹配度等级-初"])
 	}
 }
 
 // TestLoadSysConfig_ReportFieldMappingDefaultNotMutated 验证合并不污染包级 defaultReportFieldMapping。
 func TestLoadSysConfig_ReportFieldMappingDefaultNotMutated(t *testing.T) {
-	original := defaultReportFieldMapping["候选人"]
+	original := defaultReportFieldMapping["最终总分"]
 	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{
-		keyReportFieldMapping: `{"候选人":"临时目标列"}`,
+		keyReportFieldMapping: `{"最终总分":"临时目标列"}`,
 	})
 	cfg := &Config{}
 	loadSysConfig(context.Background(), hc, cfg)
 
-	if got := defaultReportFieldMapping["候选人"]; got != original {
+	if got := defaultReportFieldMapping["最终总分"]; got != original {
 		t.Fatalf("defaultReportFieldMapping 全局不应被合并污染: got=%q want=%q", got, original)
 	}
 }
 
-// TestLoadSysConfig_OwnerKeys 验证 FB-18 新增的三个归属者 sys_config 键（需求1.4）：
-// owner_report_id 解析为 int64、owner_email_column 覆盖默认值、
-// owner_email_mapping 的 key（HR 邮箱）在存入时做 TrimSpace+ToLower 归一化。
-func TestLoadSysConfig_OwnerKeys(t *testing.T) {
+// TestDefaultReportFieldMapping_NoCandidateName 验证报表侧不再配置「候选人 → 姓名」：
+// 姓名改由基础字段（report_api_field_mapping）写入，避免两路写同一列互相覆盖。
+// 同时守护报表侧其余默认键不变。
+func TestDefaultReportFieldMapping_NoCandidateName(t *testing.T) {
+	if _, ok := defaultReportFieldMapping["候选人"]; ok {
+		t.Fatalf("defaultReportFieldMapping 不应再包含「候选人」键: %v", defaultReportFieldMapping)
+	}
+	for _, larkCol := range defaultReportFieldMapping {
+		if larkCol == defaultReportAPIFieldMapping[ReportFieldKeyName] {
+			t.Fatalf("报表侧不应有任何源列写入姓名列 %q: %v", larkCol, defaultReportFieldMapping)
+		}
+	}
+	want := map[string]string{
+		ReportSourceApplicationTitle: "applicationId",
+		"最终总分":                       "人才画像评分",
+		"匹配度等级-初":                    "匹配度等级",
+		"匹配度等级-中":                    "匹配度等级",
+		"匹配度等级-高":                    "匹配度等级",
+	}
+	if len(defaultReportFieldMapping) != len(want) {
+		t.Fatalf("defaultReportFieldMapping 键数: got=%d want=%d (%v)", len(defaultReportFieldMapping), len(want), defaultReportFieldMapping)
+	}
+	for k, v := range want {
+		if got := defaultReportFieldMapping[k]; got != v {
+			t.Fatalf("defaultReportFieldMapping[%q]: got=%q want=%q", k, got, v)
+		}
+	}
+}
+
+// TestDefaultReportAPIFieldMapping_Complete 验证基础字段默认映射覆盖 design D9 的全部八个逻辑字段键，
+// 且默认列名与设计一致；岗位级别按业务要求不同步，故不在映射中。
+func TestDefaultReportAPIFieldMapping_Complete(t *testing.T) {
+	want := map[string]string{
+		ReportFieldKeyName:           "姓名",
+		ReportFieldKeyJobTitle:       "岗位名称",
+		ReportFieldKeyAcademicDegree: "学历",
+		ReportFieldKeyExperience:     "从业年限",
+		ReportFieldKeyContact:        "联系方式",
+		ReportFieldKeySource:         "简历来源",
+		ReportFieldKeyRecruitHR:      "招聘HR",
+		ReportFieldKeyPassDate:       "通过日期",
+	}
+	if len(defaultReportAPIFieldMapping) != len(want) {
+		t.Fatalf("defaultReportAPIFieldMapping 键数: got=%d want=%d (%v)", len(defaultReportAPIFieldMapping), len(want), defaultReportAPIFieldMapping)
+	}
+	for k, v := range want {
+		if got := defaultReportAPIFieldMapping[k]; got != v {
+			t.Fatalf("defaultReportAPIFieldMapping[%q]: got=%q want=%q", k, got, v)
+		}
+	}
+}
+
+// TestLoadSysConfig_ReportAPIFieldMappingMerge 验证 report_api_field_mapping 覆盖式合并：
+// 运营只改招聘HR 列名时其余八个默认键保留，且不污染包级默认映射。
+func TestLoadSysConfig_ReportAPIFieldMappingMerge(t *testing.T) {
+	original := defaultReportAPIFieldMapping[ReportFieldKeyRecruitHR]
 	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{
-		keyOwnerReportID:     "2001",
-		keyOwnerEmailColumn:  "HR邮箱",
-		keyOwnerEmailMapping: `{"  HR1@X.CoM  ":"GZ001","hr2@x.com":"GZ002"}`,
+		keyReportAPIFieldMapping: `{"report_field_recruit_hr":"负责HR"}`,
 	})
 	cfg := &Config{}
 	loadSysConfig(context.Background(), hc, cfg)
 
-	if cfg.OwnerReportID != 2001 {
-		t.Fatalf("owner_report_id: got=%d want=2001", cfg.OwnerReportID)
+	if got := cfg.ReportAPIFieldMapping[ReportFieldKeyRecruitHR]; got != "负责HR" {
+		t.Fatalf("招聘HR 列名应被覆盖: got=%q want=负责HR", got)
 	}
-	if cfg.OwnerEmailColumn != "HR邮箱" {
-		t.Fatalf("owner_email_column 应被覆盖: got=%q want=HR邮箱", cfg.OwnerEmailColumn)
+	if len(cfg.ReportAPIFieldMapping) != len(defaultReportAPIFieldMapping) {
+		t.Fatalf("覆盖式合并不应丢默认键: got=%d want=%d (%v)", len(cfg.ReportAPIFieldMapping), len(defaultReportAPIFieldMapping), cfg.ReportAPIFieldMapping)
 	}
-	// key 归一化：带大小写与前后空格的邮箱应以小写去空格形式存入。
-	if got := cfg.OwnerEmailMapping["hr1@x.com"]; got != "GZ001" {
-		t.Fatalf("owner_email_mapping key 应归一化为 hr1@x.com: got=%q want=GZ001 (map=%v)", got, cfg.OwnerEmailMapping)
+	for k, v := range defaultReportAPIFieldMapping {
+		if k == ReportFieldKeyRecruitHR {
+			continue
+		}
+		if got := cfg.ReportAPIFieldMapping[k]; got != v {
+			t.Fatalf("未覆盖键 %q 应保留默认值: got=%q want=%q", k, got, v)
+		}
 	}
-	if got := cfg.OwnerEmailMapping["hr2@x.com"]; got != "GZ002" {
-		t.Fatalf("owner_email_mapping hr2@x.com: got=%q want=GZ002", got)
-	}
-	if _, ok := cfg.OwnerEmailMapping["  HR1@X.CoM  "]; ok {
-		t.Fatalf("原始未归一化 key 不应保留: %v", cfg.OwnerEmailMapping)
+	if got := defaultReportAPIFieldMapping[ReportFieldKeyRecruitHR]; got != original {
+		t.Fatalf("defaultReportAPIFieldMapping 全局不应被合并污染: got=%q want=%q", got, original)
 	}
 }
 
-// TestLoadSysConfig_OwnerKeysUnconfigured 验证归属者三键未配置时的降级口径：
-// owner_report_id 保持 0（loadOwnerMap 据此跳过归属者取值与回填）、owner_email_mapping 保持 nil，
-// 且 loadSysConfig 不覆盖 Load 已设好的 owner_email_column 默认值（「简历接收邮箱」）。
-func TestLoadSysConfig_OwnerKeysUnconfigured(t *testing.T) {
-	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{})
-	// 模拟 Load 已铺好默认值的初始状态。
-	cfg := &Config{OwnerEmailColumn: defaultOwnerEmailColumn}
-	loadSysConfig(context.Background(), hc, cfg)
+// TestLoad_ReportAPIFieldMappingDefault 验证 sys_config 未配置 report_api_field_mapping 时，
+// Load 产出的配置使用默认映射副本（与包级变量不共享底层 map）。
+func TestLoad_ReportAPIFieldMappingDefault(t *testing.T) {
+	services := &fakeServices{hc: &fakeHostConfig{sc: &fakeSysConfig{values: map[hostconfigcap.SysConfigKey]string{}}}}
+	// 静态凭证由 String 返回默认值（空串）时 Load 会报错，故用带凭证的替身包一层。
+	cfg, err := Load(context.Background(), &credServices{fakeServices: services})
+	if err != nil {
+		t.Fatalf("Load 不应报错: %v", err)
+	}
+	if got := cfg.ReportAPIFieldMapping[ReportFieldKeyPassDate]; got != "通过日期" {
+		t.Fatalf("通过日期默认列名: got=%q want=通过日期", got)
+	}
+	cfg.ReportAPIFieldMapping[ReportFieldKeyPassDate] = "改名"
+	if defaultReportAPIFieldMapping[ReportFieldKeyPassDate] != "通过日期" {
+		t.Fatalf("Load 应返回默认映射副本, 修改配置不应污染包级变量")
+	}
+}
 
-	if cfg.OwnerReportID != 0 {
-		t.Fatalf("owner_report_id 未配置应为 0: got=%d", cfg.OwnerReportID)
+// credHostConfig 在 fakeHostConfig 基础上为飞书凭证键返回固定值，使 Load 通过凭证校验。
+type credHostConfig struct {
+	*fakeHostConfig
+}
+
+func (c *credHostConfig) String(_ context.Context, key string, defaultValue string) (string, error) {
+	switch key {
+	case keyLarkAppID:
+		return "cli_test", nil
+	case keyLarkAppSecret:
+		return "secret_test", nil
 	}
-	if len(cfg.OwnerEmailMapping) != 0 {
-		t.Fatalf("owner_email_mapping 未配置应为空: got=%v", cfg.OwnerEmailMapping)
-	}
-	if cfg.OwnerEmailColumn != defaultOwnerEmailColumn {
-		t.Fatalf("owner_email_column 未配置应保留默认值: got=%q want=%q", cfg.OwnerEmailColumn, defaultOwnerEmailColumn)
-	}
+	return defaultValue, nil
+}
+
+// credServices 让 HostConfig() 返回带凭证的 credHostConfig。
+type credServices struct {
+	*fakeServices
+}
+
+func (c *credServices) HostConfig() hostconfigcap.Service {
+	return &credHostConfig{fakeHostConfig: c.hc}
 }
 
 // 各表字段名无法统一（匹配度等级-初/中/高），默认映射把这三个源列都指向飞书同一列「匹配度等级」，
@@ -306,5 +384,46 @@ func TestDefaultReportFieldMapping_MatchLevelThreeSources(t *testing.T) {
 	}
 	if _, ok := defaultReportFieldMapping["匹配度定级备份"]; ok {
 		t.Fatalf("默认映射不应再包含旧键「匹配度定级备份」")
+	}
+}
+
+// fakeServices 是 capability.Services 的最小替身，仅 HostConfig() 返回预置替身，
+// 其余能力未实现（被调用会 panic），开关读取路径不会触达。
+type fakeServices struct {
+	capability.Services
+	hc *fakeHostConfig
+}
+
+func (f *fakeServices) HostConfig() hostconfigcap.Service { return f.hc }
+
+// TestJobEnabled_PerJobSwitch 验证各定时任务开关按 <job>_enabled 独立读取：
+// 显式置 false 的任务关闭，未配置的任务缺省开启，互不影响。
+func TestJobEnabled_PerJobSwitch(t *testing.T) {
+	ctx := context.Background()
+	services := &fakeServices{hc: &fakeHostConfig{
+		sc: &fakeSysConfig{values: map[hostconfigcap.SysConfigKey]string{}},
+		bools: map[string]bool{
+			"plugin.linapro-recruit-pipeline.candidate_poll_enabled": false,
+			"plugin.linapro-recruit-pipeline.report_sync_enabled":    true,
+		},
+	}}
+
+	cases := map[Job]bool{
+		JobCandidatePoll: false,
+		JobAIVerdict:     true, // 未配置，缺省开启
+		JobInterviewSync: true, // 未配置，缺省开启
+		JobReportSync:    true,
+	}
+	for job, want := range cases {
+		if got := JobEnabled(ctx, services, job); got != want {
+			t.Errorf("JobEnabled(%s) = %v, want %v", job, got, want)
+		}
+	}
+}
+
+// TestJobEnabled_NilServicesDefaultsTrue 验证宿主服务缺失时开关缺省开启，与 SyncEnabled 口径一致。
+func TestJobEnabled_NilServicesDefaultsTrue(t *testing.T) {
+	if !JobEnabled(context.Background(), nil, JobAIVerdict) {
+		t.Fatal("services 为 nil 时 JobEnabled 应缺省返回 true")
 	}
 }

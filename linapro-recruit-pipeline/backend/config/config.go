@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"strings"
+	"time"
 
 	"github.com/gogf/gf/v2/errors/gerror"
 
@@ -47,6 +47,22 @@ const (
 	// 一起开关），缺省 true。置 false 时插件仍正常加载，只是不声明任何定时任务——
 	// 用于本地开发，避免本地库被线上 Moka / Bitable 数据覆盖。注册时读取一次，改值需重启。
 	keySyncEnabled = "plugin.linapro-recruit-pipeline.sync_enabled"
+
+	// <job>_enabled 是单个定时任务的开关，缺省 true；与 sync_enabled 同时为 true 时该任务才会注册。
+	// 完整键由 keyJobEnabledPrefix + Job + keyJobEnabledSuffix 拼成，例如 candidate_poll_enabled。
+	// 注册时读取一次，改值需重启。
+	keyJobEnabledPrefix = "plugin.linapro-recruit-pipeline."
+	keyJobEnabledSuffix = "_enabled"
+)
+
+// Job 标识本插件的定时任务，取值同时作为单任务开关键名的前缀。
+type Job string
+
+const (
+	JobCandidatePoll Job = "candidate_poll" // 候选人轮询（需求1.1~1.4）
+	JobAIVerdict     Job = "ai_verdict"     // AI 判定扫描（需求1.5），消费候选人轮询写入的 Redis 队列
+	JobInterviewSync Job = "interview_sync" // 面试状态同步（需求2）
+	JobReportSync    Job = "report_sync"    // 报表评分回写（需求3）
 )
 
 // ============================================================================
@@ -70,18 +86,11 @@ const (
 	keyReportBitableTableID    = "plugin.linapro-recruit-pipeline.report_bitable_table_id"    // 报表评分表 table id（需求3，不回退，未配置则跳过报表同步）
 
 	// —— 报表同步（需求3）——
-	keyRecruitReportIDs = "plugin.linapro-recruit-pipeline.recruit_report_ids" // 招聘报表 ID 列表（JSON int64 数组），空则跳过报表同步
+	keyRecruitReportIDs = "plugin.linapro-recruit-pipeline.recruit_report_ids" // 招聘报表 ID 列表（JSON int64 数组），空则跳过评分列，基础字段照常回写
 
-	// —— 简历归属者回填（需求1.4）——
-	// EhrApplications 的 basicInfo.owner 生产实测恒为 nil，故归属人改从独立的 owner 报表取：
-	// 报表「申请」列（applicationId）+ HR 邮箱列 → owner_email_mapping 转工号 → empcap 解析 open_id。
-	// owner 报表独立于 recruit_report_ids（需求3 的评分报表），未配置则跳过归属者取值与回填。
-	keyOwnerReportID    = "plugin.linapro-recruit-pipeline.owner_report_id"    // owner 报表 ID（int64），未配置则跳过归属者取值与回填
-	keyOwnerEmailColumn = "plugin.linapro-recruit-pipeline.owner_email_column" // owner 报表内 HR 邮箱列标题，默认 defaultOwnerEmailColumn
-	// owner_email_mapping 是 HR 邮箱→Moka 工号的小映射表（公司约 10 个 HR、邮箱唯一）。
-	// 报表 owner 列给的是 HR 邮箱而非工号，转成工号后才能复用既有的
-	// empcap.LarkOpenIDResolverByEmployeeNos（工号是 employee.moka_employee_no 稳定外键）。
-	keyOwnerEmailMapping = "plugin.linapro-recruit-pipeline.owner_email_mapping" // HR 邮箱→工号映射（JSON 对象 {email:工号}）
+	// 简历归属人工号直接取 EhrApplications 的 basicInfo.owner.employeeId（需求1.4 修订：
+	// 原先走 owner 报表 + HR 邮箱映射的三段链，现已废弃，不再有 owner_report_id /
+	// owner_email_column / owner_email_mapping 三个 sys_config 键）。
 
 	// —— AI 判定等待时长（运行时读取，可热更新）——
 	keyAIWaitMinutes = "plugin.linapro-recruit-pipeline.ai_wait_minutes" // AI 分析等待时长（分钟），默认 defaultAIWaitMinutes
@@ -96,7 +105,11 @@ const (
 	keyFieldMapping = "plugin.linapro-recruit-pipeline.field_mapping" // 逻辑字段→飞书列名映射（JSON 对象，需求1/2），空用 defaultFieldMapping
 	// report_field_mapping 是需求3 报表评分回写专用的列映射，独立于 field_mapping。
 	// key 为 Moka 报表列标题（源），value 为飞书目标列名，空用 defaultReportFieldMapping。
+	// 本映射只负责评分列；姓名等基础字段由 report_api_field_mapping 负责。
 	keyReportFieldMapping = "plugin.linapro-recruit-pipeline.report_field_mapping" // 报表列映射（JSON 对象，需求3）
+	// report_api_field_mapping 是需求3 报表评分表的基础字段列映射，数据源为 EhrApplications 而非报表。
+	// key 为 ReportFieldKey* 逻辑字段键，value 为飞书目标列名，覆盖式合并到 defaultReportAPIFieldMapping。
+	keyReportAPIFieldMapping = "plugin.linapro-recruit-pipeline.report_api_field_mapping" // 报表评分表基础字段列映射（JSON 对象，需求3）
 	// ai_verdict_field 对应 Bitable 中存放 AI 判定结论的列名；
 	// ai_verdict_excluded 是 JSON 字符串数组，列出命中后直接出队、不推进的判定值。
 	keyAIVerdictField    = "plugin.linapro-recruit-pipeline.ai_verdict_field"    // AI 判定结论列名，默认 defaultAIVerdictField
@@ -133,8 +146,16 @@ const (
 	defaultReportSyncIntervalMinutes = 5 // 人才画像评分报表同步定时任务默认轮询间隔（分钟）
 
 	defaultAIVerdictField = "AI评估结论" // AI 判定结论默认列名
+)
 
-	defaultOwnerEmailColumn = "简历接收邮箱" // owner 报表内 HR 邮箱列标题默认值（需求1.4）
+// 需求3 报表评分表基础字段名单的申请时间回溯窗口。本期不做 sys_config 化，
+// 后续需要运营调节时再提升为配置键。导出供 job 包计算 applicationAppliedAtStartTime。
+const (
+	// ReportUnarchivedLookback 是未归档申请（仅面试阶段）的申请时间回溯窗口。
+	ReportUnarchivedLookback = 7 * 24 * time.Hour
+	// ReportArchivedLookback 是已归档申请（仅面试阶段）的申请时间回溯窗口，只用于补写刚归档、
+	// 尚未写入本表的尾部申请；超出窗口且从未写入的归档申请不会被补写（见 design D3）。
+	ReportArchivedLookback = 2 * 24 * time.Hour
 )
 
 // defaultAIVerdictExcluded 列出命中后直接出队、不推进面试的 AI 判定值。
@@ -158,9 +179,9 @@ const (
 	FieldKeySource         = "source"          // 简历来源列
 	FieldKeyResume         = "resume"          // 简历纯文本列
 	FieldKeyResumeFile     = "resume_file"     // 简历附件列
-	// FieldKeyResumeOwner 是「简历归属者」人员列。归属人工号来自 owner 报表（需求1.4·FB-18：
-	// basicInfo.owner 生产实测恒为 nil，改从 owner_report_id 报表取 HR 邮箱经 owner_email_mapping
-	// 转工号），再经 empcap.LarkOpenIDResolverByEmployeeNos 解析为 open_id 集合后写入。
+	// FieldKeyResumeOwner 是「简历归属者」人员列。归属人工号直接取 EhrApplications 的
+	// basicInfo.owner.employeeId（需求1.4 修订，原 owner 报表 + 邮箱映射链已废弃），
+	// 再经 empcap.LarkOpenIDResolverByEmployeeNos 解析为 open_id 集合后写入。
 	// 该列为飞书人员字段（TypeUser），不接受纯字符串，故解析结果经 CreateOp/UpdateOp.Persons
 	// 旁路交给共享库序列化，不进 Fields 文本列。
 	FieldKeyResumeOwner = "resume_owner" // 简历归属者人员列（工号→open_id）
@@ -168,15 +189,17 @@ const (
 	// recommendedTime（推荐时间）回填至此列；该列为飞书日期字段（TypeDateTime）。
 	FieldKeyPassDate = "pass_date" // 通过日期列（accept 时回填 recommendedTime）
 	// 需求2 面试状态表字段键。
-	FieldKeyApplicationID  = "applicationId"   // applicationId 字段，与轮次组合为唯一键
-	FieldKeyInterviewRound = "interview_round" // 面试轮次名称（roundName），与 applicationId 组合为唯一键
-	FieldKeyCandidateName  = "candidate_name"  // 候选人姓名（basicInfo.name）
-	FieldKeyInterviewType  = "interview_type"  // 面试方式（现场/电话/视频面试）
-	FieldKeyInterviewTime  = "interview_time"  // 面试开始时间（startTime）
-	FieldKeyInterviewer    = "interviewer"     // 面试官工号（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId→open_id）
-	FieldKeyVideoURL       = "video_url"       // 视频面试链接（intervieweeVideoUrl）
-	FieldKeyAttendResult   = "attend_result"   // 是否应约（status=已取消 即未应约）
-	FieldKeyUnattendReason = "unattend_reason" // 未应约原因（取自 basicInfo.archiveReasons）
+	FieldKeyApplicationID    = "applicationId"      // applicationId 字段，与 groupInterviewId 组合为唯一键
+	FieldKeyGroupInterviewID = "group_interview_id" // Moka 全局唯一面试标识（interviewInfo[].groupInterviewId），与 applicationId 组合为唯一键
+	FieldKeyInterviewRound   = "interview_round"    // 面试轮次名称（roundName），普通业务列，不参与唯一键
+	FieldKeyRecruitHR        = "recruit_hr"         // 招聘HR 人员列（basicInfo.owner.employeeId 工号→open_id）
+	FieldKeyCandidateName    = "candidate_name"     // 候选人姓名（basicInfo.name）
+	FieldKeyInterviewType    = "interview_type"     // 面试方式（现场/电话/视频面试）
+	FieldKeyInterviewTime    = "interview_time"     // 面试开始时间（startTime）
+	FieldKeyInterviewer      = "interviewer"        // 面试官工号（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId→open_id）
+	FieldKeyVideoURL         = "video_url"          // 视频面试链接（intervieweeVideoUrl）
+	FieldKeyAttendResult     = "attend_result"      // 是否应约（status=已取消 即未应约）
+	FieldKeyUnattendReason   = "unattend_reason"    // 未应约原因（取自 basicInfo.archiveReasons）
 )
 
 // 需求3 报表评分表列映射固定的 Moka 报表源列标题键。
@@ -184,29 +207,45 @@ const (
 // 「申请」列的 value（默认 applicationId）作为报表评分表唯一键列，由报表同步任务单独处理。
 const ReportSourceApplicationTitle = "申请" // Moka 报表 applicationId 列的固定标题（唯一键源列）
 
+// report_api_field_mapping 的逻辑字段键常量（需求3 报表评分表基础字段）。
+// 与 field_mapping 的 FieldKey* 相互独立：两张表目标列不同，运营可分别改名。
+// 运营改的是各键映射到的飞书列名（值），键本身是代码契约。
+const (
+	ReportFieldKeyName           = "report_field_name"            // 姓名，取 basicInfo.name
+	ReportFieldKeyJobTitle       = "report_field_job_title"       // 岗位名称，取 jobInfo.title
+	ReportFieldKeyAcademicDegree = "report_field_academic_degree" // 学历，取 basicInfo.academicDegree 中文原值，不做编码转换
+	ReportFieldKeyExperience     = "report_field_experience"      // 从业年限，取 basicInfo.experience（0 也写）
+	ReportFieldKeyContact        = "report_field_contact"         // 联系方式，按「电话 / 邮箱」拼接
+	ReportFieldKeySource         = "report_field_source"          // 简历来源，取 basicInfo.sourceName
+	ReportFieldKeyRecruitHR      = "report_field_recruit_hr"      // 招聘HR 人员列，取 basicInfo.owner.employeeId → open_id
+	ReportFieldKeyPassDate       = "report_field_pass_date"       // 通过日期列，取最早 accept 的 handleTime，只补空
+)
+
 // defaultFieldMapping 将逻辑候选人字段键映射到飞书 Bitable 列名。
 // 当 sys_config field_mapping 未配置时使用，保证插件开箱即用。
 // 运营人员可通过 field_mapping sys_config 键覆盖（免部署改列名）。
 var defaultFieldMapping = map[string]string{
-	FieldKeyName:           "候选人",
-	FieldKeyContact:        "联系方式",
-	FieldKeyExperience:     "从业年限",
-	FieldKeyAcademicDegree: "学历",
-	FieldKeyLastSchool:     "毕业院校",
-	FieldKeySource:         "简历来源",          // 简历来源渠道，取自 basicInfo.sourceName（如「Boss直聘」）
-	FieldKeyResume:         "简历内容",          // 简历纯文本，值由 Moka resumeContent 接口注入
-	FieldKeyResumeFile:     "简历附件",          // 简历原文件附件，值由 basicInfo.resumeUrl 下载后转存飞书注入
-	FieldKeyResumeOwner:    "简历归属者",         // 简历归属者人员列，值由 owner 报表 HR 邮箱经 owner_email_mapping 转工号、再经 empcap 解析为 open_id 注入
-	FieldKeyPassDate:       "通过日期",          // 通过日期列，值由 Moka get_handle_Result 的 recommendedTime（accept 时）回填
-	FieldKeyApplicationID:  "applicationId", // 需求2：Moka applicationId，与 interview_round 组合为面试状态表唯一键
-	FieldKeyInterviewRound: "面试轮次",          // 需求2：面试轮次名称（roundName），与 applicationId 组合为唯一键
-	FieldKeyCandidateName:  "姓名",            // 需求2：候选人姓名（basicInfo.name）
-	FieldKeyInterviewType:  "面试方式",          // 需求2：面试方式（现场/电话/视频面试）
-	FieldKeyInterviewTime:  "面试时间",          // 需求2：面试开始时间（startTime）
-	FieldKeyInterviewer:    "面试官",           // 需求2：面试官人员列（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId 工号→open_id）
-	FieldKeyVideoURL:       "视频面试链接",        // 需求2：视频面试链接（intervieweeVideoUrl）
-	FieldKeyAttendResult:   "是否应约",          // 需求2：是否应约（status=已取消 即未应约）
-	FieldKeyUnattendReason: "未应约原因",         // 需求2：未应约原因（取自 basicInfo.archiveReasons）
+	FieldKeyName:             "候选人",
+	FieldKeyContact:          "联系方式",
+	FieldKeyExperience:       "从业年限",
+	FieldKeyAcademicDegree:   "学历",
+	FieldKeyLastSchool:       "毕业院校",
+	FieldKeySource:           "简历来源",          // 简历来源渠道，取自 basicInfo.sourceName（如「Boss直聘」）
+	FieldKeyResume:           "简历内容",          // 简历纯文本，值由 Moka resumeContent 接口注入
+	FieldKeyResumeFile:       "简历附件",          // 简历原文件附件，值由 basicInfo.resumeUrl 下载后转存飞书注入
+	FieldKeyResumeOwner:      "简历归属者",         // 简历归属者人员列，值由 basicInfo.owner.employeeId 经 empcap 解析为 open_id 注入
+	FieldKeyPassDate:         "通过日期",          // 通过日期列，值由 Moka get_handle_Result 的 recommendedTime（accept 时）回填
+	FieldKeyApplicationID:    "applicationId", // 需求2：Moka applicationId，与 group_interview_id 组合为面试状态表唯一键
+	FieldKeyGroupInterviewID: "面试Id",          // 需求2：Moka 全局唯一面试标识 groupInterviewId，与 applicationId 组合为唯一键
+	FieldKeyInterviewRound:   "面试轮次",          // 需求2：面试轮次名称（roundName），普通业务列
+	FieldKeyRecruitHR:        "招聘HR",          // 需求2：招聘HR 人员列（basicInfo.owner.employeeId 工号→open_id）
+	FieldKeyCandidateName:    "姓名",            // 需求2：候选人姓名（basicInfo.name）
+	FieldKeyInterviewType:    "面试方式",          // 需求2：面试方式（现场/电话/视频面试）
+	FieldKeyInterviewTime:    "面试时间",          // 需求2：面试开始时间（startTime）
+	FieldKeyInterviewer:      "面试官",           // 需求2：面试官人员列（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId 工号→open_id）
+	FieldKeyVideoURL:         "视频面试链接",        // 需求2：视频面试链接（intervieweeVideoUrl）
+	FieldKeyAttendResult:     "是否应约",          // 需求2：是否应约（status=已取消 即未应约）
+	FieldKeyUnattendReason:   "未应约原因",         // 需求2：未应约原因（取自 basicInfo.archiveReasons）
 }
 
 // defaultReportFieldMapping 是需求3 报表评分回写的默认列映射，独立于 defaultFieldMapping（需求1/2 共用）。
@@ -216,14 +255,29 @@ var defaultFieldMapping = map[string]string{
 // 运营人员可通过 report_field_mapping sys_config 键覆盖（免部署改列名）。
 // 「匹配度等级-初/中/高」是三个不同报表数据源的匹配度列，因各表字段名无法统一而分别命名，
 // 但在飞书报表评分表中都回写到同一列「匹配度等级」（多源列→单目标列合并）。同一候选人在多个
-// 报表命中时，按 recordID 合并、后出现的报表覆盖先出现的值（见 mergeReportUpdates）。
+// 报表命中时，按 applicationId 归并、后出现的报表覆盖先出现的值（见 collectReportScores）。
+// 本映射只负责评分列：姓名由 defaultReportAPIFieldMapping 从 EhrApplications 写入，
+// 此处不再配置「候选人 → 姓名」，避免两路写同一列互相覆盖。
 var defaultReportFieldMapping = map[string]string{
 	ReportSourceApplicationTitle: "applicationId", // Moka「申请」列 → 飞书 applicationId（唯一键）
-	"候选人":                        "姓名",            // Moka「候选人」列 → 飞书「姓名」列
 	"最终总分":                       "人才画像评分",        // Moka「最终总分」列 → 飞书「人才画像评分」列
 	"匹配度等级-初":                    "匹配度等级",         // Moka 数据源1「匹配度等级-初」列 → 飞书「匹配度等级」列
 	"匹配度等级-中":                    "匹配度等级",         // Moka 数据源2「匹配度等级-中」列 → 飞书「匹配度等级」列
 	"匹配度等级-高":                    "匹配度等级",         // Moka 数据源3「匹配度等级-高」列 → 飞书「匹配度等级」列
+}
+
+// defaultReportAPIFieldMapping 是需求3 报表评分表基础字段的默认列映射（逻辑字段键 → 飞书列名），
+// 数据源为 EhrApplications 与 get_handle_Result。默认列名按 design D9 假设，
+// 实际列名以线上报表评分表为准，不一致时经 sys_config report_api_field_mapping 覆盖。
+var defaultReportAPIFieldMapping = map[string]string{
+	ReportFieldKeyName:           "姓名",
+	ReportFieldKeyJobTitle:       "岗位名称",
+	ReportFieldKeyAcademicDegree: "学历",
+	ReportFieldKeyExperience:     "从业年限",
+	ReportFieldKeyContact:        "联系方式",
+	ReportFieldKeySource:         "简历来源",
+	ReportFieldKeyRecruitHR:      "招聘HR", // 飞书人员列（TypeUser），经 Persons 旁路写入
+	ReportFieldKeyPassDate:       "通过日期", // 飞书日期列（TypeDateTime），写入毫秒
 }
 
 // Config 是插件每次执行周期解析出的完整配置。
@@ -251,16 +305,8 @@ type Config struct {
 	InterviewStageID        int64 // 「面试」阶段 ID（type=201），需求2 从该阶段拉取候选人做面试取消状态回写
 	DeptScreeningStageID    int64 // 「用人部门筛选」阶段 ID（type=200），AI 判定通过后将候选人推进到该阶段
 
-	// 报表同步：为空时跳过本轮报表同步任务。
-	RecruitReportIDs []int64 // Moka 招聘报表 ID 列表，报表同步的数据源；为空则跳过报表同步
-
-	// 简历归属者回填（需求1.4）。owner 报表独立于 RecruitReportIDs（需求3 评分报表）。
-	OwnerReportID int64 // owner 报表 ID；未配置（0）则跳过归属者取值与回填，不影响其余字段
-	// OwnerEmailColumn 是 owner 报表内 HR 邮箱列标题，未配置回退 defaultOwnerEmailColumn。
-	OwnerEmailColumn string // owner 报表 HR 邮箱列标题（sys_config，默认「简历接收邮箱」）
-	// OwnerEmailMapping 是 HR 邮箱→Moka 工号映射；key 在加载时已做 TrimSpace+ToLower 归一化，
-	// 查找前对报表邮箱值同样归一化，避免大小写/空格漏配。
-	OwnerEmailMapping map[string]string // HR 邮箱→工号映射（sys_config，JSON，key 已归一化）
+	// 报表评分列来源：为空时跳过评分列，基础字段照常回写。
+	RecruitReportIDs []int64 // Moka 招聘报表 ID 列表，报表评分列的数据源；为空则跳过评分列，基础字段照常回写
 
 	// AI 判定任务：从 analyzing_at 起等待多少分钟后再读取 ai_verdict。
 	AIWaitMinutes int // AI 分析等待时长（分钟）：从 analyzing_at 起等待多久后再读取 ai_verdict
@@ -283,6 +329,10 @@ type Config struct {
 	// ReportFieldMapping 是需求3 报表评分回写专用的列映射，独立于 FieldMapping。
 	// key 为 Moka 报表列标题（源），value 为飞书目标列名；未配置时回退 defaultReportFieldMapping。
 	ReportFieldMapping map[string]string // Moka 报表列标题→飞书目标列名映射（sys_config，JSON，需求3）
+
+	// ReportAPIFieldMapping 是需求3 报表评分表基础字段的列映射，独立于 ReportFieldMapping。
+	// key 为 ReportFieldKey* 逻辑字段键，value 为飞书目标列名；未配置时回退 defaultReportAPIFieldMapping。
+	ReportAPIFieldMapping map[string]string // 逻辑字段→飞书列名映射（sys_config，JSON，需求3 基础字段）
 
 	// AIVerdictField 是 Bitable 中存放 AI 判定结论的列名，默认"AI评估结论"。
 	// 可通过 sys_config ai_verdict_field 覆盖，以适应不同表结构。
@@ -335,10 +385,22 @@ func intervalMinutesOrDefault(ctx context.Context, services capability.Services,
 // 置 false 时 registerJobs 不声明任何任务，插件其余能力（路由 / 菜单）不受影响。
 // 在任务注册阶段调用一次，改值需重启。
 func SyncEnabled(ctx context.Context, services capability.Services) bool {
+	return boolOrTrue(ctx, services, keySyncEnabled)
+}
+
+// JobEnabled 读取单个定时任务的开关（<job>_enabled），缺省 true。
+// 只管该任务自身；总开关 sync_enabled 由调用方另行判断。在任务注册阶段调用一次，改值需重启。
+func JobEnabled(ctx context.Context, services capability.Services, job Job) bool {
+	return boolOrTrue(ctx, services, keyJobEnabledPrefix+string(job)+keyJobEnabledSuffix)
+}
+
+// boolOrTrue 读取指定静态配置键的布尔值；services/HostConfig 缺失或读取失败时返回 true，
+// 保证线上不配置开关也能照常运行。
+func boolOrTrue(ctx context.Context, services capability.Services, key string) bool {
 	if services == nil || services.HostConfig() == nil {
 		return true
 	}
-	enabled, err := services.HostConfig().Bool(ctx, keySyncEnabled, true)
+	enabled, err := services.HostConfig().Bool(ctx, key, true)
 	if err != nil {
 		return true
 	}
@@ -386,9 +448,9 @@ func Load(ctx context.Context, services capability.Services) (*Config, error) {
 		ReportSyncIntervalMinutes:    reportSyncInterval,
 		FieldMapping:                 maps.Clone(defaultFieldMapping),
 		ReportFieldMapping:           maps.Clone(defaultReportFieldMapping),
+		ReportAPIFieldMapping:        maps.Clone(defaultReportAPIFieldMapping),
 		AIVerdictField:               defaultAIVerdictField,
 		AIVerdictExcluded:            defaultAIVerdictExcluded,
-		OwnerEmailColumn:             defaultOwnerEmailColumn,
 		MaxCandidatesPerCycle:        DefaultMaxCandidatesPerCycle,
 	}
 
@@ -441,31 +503,14 @@ func loadSysConfig(ctx context.Context, hc hostconfigcap.Service, cfg *Config) {
 		cfg.MaxCandidatesPerCycle = int(v)
 	}
 
-	if raw, ok := sysConfigString(ctx, sc, keyFieldMapping); ok {
-		var m map[string]string
-		if err := json.Unmarshal([]byte(raw), &m); err == nil && len(m) > 0 {
-			// 覆盖式合并：只替换运营显式配置的键，保留 defaultFieldMapping
-			// 中未覆盖的键（尤其是需求2 的 applicationId/interview_round 等组合键列），
-			// 避免运营只配了需求1.1 候选人列时丢失需求2 列导致面试同步守卫失败。
-			// FieldMapping 为 nil 时（如直接调用 loadSysConfig 未经 Load 初始化）先补一份默认映射底座。
-			if cfg.FieldMapping == nil {
-				cfg.FieldMapping = maps.Clone(defaultFieldMapping)
-			}
-			maps.Copy(cfg.FieldMapping, m)
-		}
-	}
-	// 需求3 报表列映射独立于 field_mapping，同样采用覆盖式合并：
-	// 只替换运营显式配置的 Moka 报表列标题，保留 defaultReportFieldMapping 中未覆盖的键，
-	// 避免运营只改一列时丢失其余列映射。ReportFieldMapping 为 nil 时先补默认底座。
-	if raw, ok := sysConfigString(ctx, sc, keyReportFieldMapping); ok {
-		var m map[string]string
-		if err := json.Unmarshal([]byte(raw), &m); err == nil && len(m) > 0 {
-			if cfg.ReportFieldMapping == nil {
-				cfg.ReportFieldMapping = maps.Clone(defaultReportFieldMapping)
-			}
-			maps.Copy(cfg.ReportFieldMapping, m)
-		}
-	}
+	// 三个列映射均采用覆盖式合并（见 mergeMappingConfig）：
+	//   - field_mapping：保留 defaultFieldMapping 中未覆盖的键（尤其是需求2 的 applicationId/interview_round
+	//     等组合键列），避免运营只配了需求1.1 候选人列时丢失需求2 列导致面试同步守卫失败；
+	//   - report_field_mapping：需求3 评分列映射独立于 field_mapping，只替换运营显式配置的 Moka 报表列标题；
+	//   - report_api_field_mapping：需求3 报表评分表基础字段列映射，只替换运营显式配置的逻辑字段键。
+	mergeMappingConfig(ctx, sc, keyFieldMapping, &cfg.FieldMapping, defaultFieldMapping)
+	mergeMappingConfig(ctx, sc, keyReportFieldMapping, &cfg.ReportFieldMapping, defaultReportFieldMapping)
+	mergeMappingConfig(ctx, sc, keyReportAPIFieldMapping, &cfg.ReportAPIFieldMapping, defaultReportAPIFieldMapping)
 	if v, ok := sysConfigString(ctx, sc, keyAIVerdictField); ok {
 		cfg.AIVerdictField = v
 	}
@@ -475,33 +520,25 @@ func loadSysConfig(ctx context.Context, hc hostconfigcap.Service, cfg *Config) {
 			cfg.AIVerdictExcluded = list
 		}
 	}
+}
 
-	// —— 简历归属者回填（需求1.4）——
-	// owner_report_id 未配置（或非正）时保持 0，loadOwnerMap 据此跳过归属者取值与回填。
-	if v, ok := sysConfigPositiveInt64(ctx, sc, keyOwnerReportID); ok {
-		cfg.OwnerReportID = v
+// mergeMappingConfig 读取 JSON 对象型列映射 sys_config 并覆盖式合并到 *dst：只替换运营显式配置的键，
+// 其余键保留默认底座，避免运营只改一列时丢失其余列映射。*dst 为 nil 时（如直接调用 loadSysConfig
+// 未经 Load 初始化）先克隆 def 作为底座，不修改包级默认映射。键不存在、JSON 解析失败或为空对象时
+// 保持 *dst 原值。
+func mergeMappingConfig(ctx context.Context, sc hostconfigcap.SysConfigService, key hostconfigcap.SysConfigKey, dst *map[string]string, def map[string]string) {
+	raw, ok := sysConfigString(ctx, sc, key)
+	if !ok {
+		return
 	}
-	if v, ok := sysConfigString(ctx, sc, keyOwnerEmailColumn); ok {
-		cfg.OwnerEmailColumn = v
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || len(m) == 0 {
+		return
 	}
-	// owner_email_mapping 的 key（HR 邮箱）在存入前统一 TrimSpace+ToLower 归一化，
-	// 与 loadOwnerMap 查找侧的归一化对齐，避免大小写/空格漏配。
-	if raw, ok := sysConfigString(ctx, sc, keyOwnerEmailMapping); ok {
-		var m map[string]string
-		if err := json.Unmarshal([]byte(raw), &m); err == nil && len(m) > 0 {
-			normalized := make(map[string]string, len(m))
-			for email, empNo := range m {
-				key := strings.ToLower(strings.TrimSpace(email))
-				if key == "" {
-					continue
-				}
-				normalized[key] = empNo
-			}
-			if len(normalized) > 0 {
-				cfg.OwnerEmailMapping = normalized
-			}
-		}
+	if *dst == nil {
+		*dst = maps.Clone(def)
 	}
+	maps.Copy(*dst, m)
 }
 
 // sysConfigString 读取非空的 sys_config 值。键不存在、出错或值为空白时 ok 为 false，

@@ -78,10 +78,9 @@ func RunCandidatePoll(ctx context.Context, cfg *config.Config, mokaClient *mokab
 
 	logger.Infof(ctx, "candidate-poll: 简历评估池Bitable 现有 %d 条记录", len(index))
 
-	// 4.1 加载 owner 报表映射（需求1.4·归属者回填）。报表非实时（5–20 分钟刷新）+ skip-once 去重，
-	// 故归属者取值走「报表 + 回填」：一次报表拉取同时喂插入路径与回填路径。
-	// owner_report_id 未配置、报表失败等降级情况返回空 map，不阻断轮询。
-	ownerMap := loadOwnerMap(ctx, mokaClient, cfg)
+	// 4.1 归属者映射（需求1.4·归属者回填）：直接取本轮 EhrApplications 的 basicInfo.owner.employeeId，
+	// 不再拉 owner 报表、也不做邮箱转换。一次遍历同时喂插入路径与回填路径。
+	ownerMap := buildOwnerMap(applications)
 
 	// 5. 遍历处理
 	// 单周期限量（max_candidates_per_cycle）：每个新候选人需串行下载简历、上传飞书附件、写 Bitable，
@@ -129,73 +128,6 @@ func RunCandidatePoll(ctx context.Context, cfg *config.Config, mokaClient *mokab
 
 	logger.Infof(ctx, "candidate-poll: 完成, 新建=%d, 跳过=%d, 回填行数=%d", created, skipped, backfilled)
 	return nil
-}
-
-// loadOwnerMap 拉取 owner 报表（需求1.4），构建 applicationId → HR 工号 映射。
-// 按报表「申请」列（applicationId，同需求3 固定标题）与 owner_email_column 列标题定位 dataIndex，
-// 遍历 rows 建映射：HR 邮箱经 TrimSpace+ToLower 归一化后查 owner_email_mapping 转工号。
-// 降级（返回空 map、不阻断轮询）：owner_report_id 未配置、报表拉取失败、报表无行、缺「申请」或邮箱列。
-func loadOwnerMap(ctx context.Context, mokaClient *mokabackend.Client, cfg *config.Config) map[string]string {
-	if cfg.OwnerReportID == 0 {
-		logger.Debugf(ctx, "candidate-poll: owner_report_id 未配置, 跳过归属者取值与回填")
-		return nil
-	}
-	if len(cfg.OwnerEmailMapping) == 0 {
-		logger.Warningf(ctx, "candidate-poll: owner_email_mapping 未配置, 跳过归属者取值与回填")
-		return nil
-	}
-
-	report, err := mokaClient.GetReportData(ctx, cfg.OwnerReportID)
-	if err != nil {
-		logger.Warningf(ctx, "candidate-poll: GetReportData owner_report_id=%d 失败, 跳过归属者: %v", cfg.OwnerReportID, err)
-		return nil
-	}
-	if report == nil || len(report.Rows) == 0 {
-		logger.Infof(ctx, "candidate-poll: owner 报表 %d 无行数据, 跳过归属者", cfg.OwnerReportID)
-		return nil
-	}
-
-	// 按 header title 定位 dataIndex：join 键列「申请」（applicationId）+ HR 邮箱列（owner_email_column）。
-	byTitle := make(map[string]string, len(report.Headers))
-	for _, h := range report.Headers {
-		byTitle[h.Title] = h.DataIndex
-	}
-	appDataIndex, ok := byTitle[config.ReportSourceApplicationTitle]
-	if !ok {
-		logger.Warningf(ctx, "candidate-poll: owner 报表缺少「%s」列, 跳过归属者", config.ReportSourceApplicationTitle)
-		return nil
-	}
-	emailDataIndex, ok := byTitle[cfg.OwnerEmailColumn]
-	if !ok {
-		logger.Warningf(ctx, "candidate-poll: owner 报表缺少 HR 邮箱列「%s」, 跳过归属者", cfg.OwnerEmailColumn)
-		return nil
-	}
-
-	ownerMap := make(map[string]string, len(report.Rows))
-	for _, rowData := range report.Rows {
-		appVal := ""
-		if v, ok := rowData[appDataIndex]; ok {
-			appVal = normalizeID(fmt.Sprintf("%v", v))
-		}
-		if appVal == "" {
-			continue
-		}
-		email := ""
-		if v, ok := rowData[emailDataIndex]; ok {
-			email = strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v)))
-		}
-		if email == "" {
-			continue
-		}
-		empNo := cfg.OwnerEmailMapping[email]
-		if empNo == "" {
-			logger.Warningf(ctx, "candidate-poll: HR 邮箱 %q 未配 owner_email_mapping, applicationId=%s 跳过归属者", email, appVal)
-			continue
-		}
-		ownerMap[appVal] = empNo
-	}
-	logger.Infof(ctx, "candidate-poll: owner 报表解析出 %d 条 applicationId→工号 映射", len(ownerMap))
-	return ownerMap
 }
 
 // backfillRowFields 遍历候选表全表 records，编排两条回填路径并合并为一次 BatchUpdate：
@@ -329,14 +261,10 @@ func collectAcceptTimes(ctx context.Context, mokaClient *mokabackend.Client, app
 		return nil
 	}
 
-	const batchSize = 50
 	acceptMap := make(map[string]int64)
-	for start := 0; start < len(appIDs); start += batchSize {
-		end := start + batchSize
-		if end > len(appIDs) {
-			end = len(appIDs)
-		}
-		results, err := mokaClient.GetHandleResult(ctx, appIDs[start:end])
+	for start := 0; start < len(appIDs); start += handleResultBatchSize {
+		end := min(start+handleResultBatchSize, len(appIDs))
+		results, err := mokaClient.GetHandleResult(ctx, appIDs[start:end], nil)
 		if err != nil {
 			logger.Warningf(ctx, "candidate-poll: GetHandleResult 失败, 本轮跳过通过日期回填: %v", err)
 			return nil
@@ -480,7 +408,7 @@ func mergeBackfillUpdates(ownerUpdates, passUpdates []lark.UpdateOp) []lark.Upda
 }
 
 // processCandidate 处理单个候选人：获取简历 → 下载附件 → 写 Bitable → 入队。
-// ownerEmployeeNo 为该候选人在 owner 报表命中的 HR 工号（未命中为空串，归属者列留空由回填补上），
+// ownerEmployeeNo 为该候选人 basicInfo.owner 的工号（无归属人为空串，归属者列留空由回填补上），
 // resolveOwner 把它解析为写表格应用作用域的 open_id 集合后经 Persons 旁路写入。
 func processCandidate(
 	ctx context.Context,
@@ -557,18 +485,7 @@ func buildRowFromBasicInfo(info mokabackend.ApplicationBasicInfo, fieldMapping m
 	}
 	// 联系方式：合并电话和邮箱
 	if col := fieldMapping[config.FieldKeyContact]; col != "" {
-		contact := ""
-		if info.Phone != "" {
-			contact = info.Phone
-		}
-		if info.Email != "" {
-			if contact != "" {
-				contact += " / " + info.Email
-			} else {
-				contact = info.Email
-			}
-		}
-		if contact != "" {
+		if contact := joinContact(info.Phone, info.Email); contact != "" {
 			row[col] = contact
 		}
 	}
@@ -590,7 +507,7 @@ func buildRowFromBasicInfo(info mokabackend.ApplicationBasicInfo, fieldMapping m
 }
 
 // buildOwnerPersons 把归属人工号解析为「简历归属者」列的 open_id 集合并打包成人员列旁路。
-// 工号来自 owner 报表（需求1.4，非 basicInfo.owner —— 后者生产实测恒为 nil），命中即写、
+// 工号来自 basicInfo.owner（需求1.4 修订，直取接口、不再走 owner 报表与邮箱映射），命中即写、
 // 未命中/解析不到 open_id 时返回 nil，留给回填路径补齐。人员列不走 Row：飞书人员字段只接受
 // 用户 id 对象数组，Row 里的工号文本会被飞书整批拒绝。
 func buildOwnerPersons(

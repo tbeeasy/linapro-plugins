@@ -25,6 +25,19 @@ Moka 招聘 OpenAPI 的 Go 客户端，供需要访问 Moka 招聘系统的源�
 - **阶段**（`stage.go`）：`GetStagesList`。
 - **报表**（`report.go`）：`GetReportData`，返回`ReportHeader`/`ReportData`。
 
+## 应聘记录投影
+
+本库只做 Moka 响应的反序列化与投影，拼接、展示格式和业务筛选由调用方负责。
+
+| 方法 / 类型 | 契约 |
+|-------------|------|
+| `EhrApplication.BasicInfo` | `basicInfo`中的身份、联系方式、学历、来源、阶段与归档字段 |
+| `ApplicationBasicInfo.SourceType` | `basicInfo.sourceType`原始取值（文档标注为整数、实际也可能是字符串，两种形态都可解析），经`SourceType.String()`读取；字段缺失或为`null`时为空串。转换为展示文案由调用方负责 |
+| `EhrApplication.JobInfo` | `jobInfo.title`与`jobInfo.jobRanksInfo[]`（`Name`、`Type`、`Level`）；`jobInfo`缺失或为`null`时为零值 |
+| `JobRank.Level` | 文档标注为 string、实测为数字，两种形态都经`Level.String()`以字符串读取 |
+| `JobInfo.RankNames()` | 非空级别名称，按出现顺序去重；无级别时返回`nil`，拼接由调用方负责 |
+| `GetHandleResult(ctx, applicationIDs, stageIDs)` | `applicationIDs`对应必填的`applicationIdList`，为空时直接返回空切片、不发请求；`stageIDs`对应可选的阶段过滤`stageIdList`，为空时不携带该键。阶段过滤由 Moka 服务端完成，本库不在本地过滤 |
+
 ## 用法
 
 ```go

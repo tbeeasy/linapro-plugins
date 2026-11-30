@@ -1,11 +1,35 @@
+// 本文件测试 client.go 的传输层与鉴权头，并提供本包各接口测试共用的 httptest 客户端替身。
+
 package moka
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
+
+// newTestServer 返回一个指向测试服务器的客户端，该服务器按给定的状态码与
+// 响应体应答，并捕获最近一次请求的路径与请求体。服务器随当前测试结束关闭。
+func newTestServer(t *testing.T, status int, respBody string, capture func(path string, reqBody []byte)) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("读取请求体失败: %v", err)
+		}
+		if capture != nil {
+			capture(r.URL.Path, body)
+		}
+		w.WriteHeader(status)
+		if _, err := w.Write([]byte(respBody)); err != nil {
+			t.Errorf("写响应体失败: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return NewClient(srv.URL, NewBasicAuth(BasicCredential{APIKey: "k"}))
+}
 
 func TestBasicAuthHeader_TrailingColon(t *testing.T) {
 	// Basic base64("mykey:") —— 密码为空，冒号是必须的。
@@ -71,7 +95,9 @@ func TestPutQuery_EncodesParamsAndSucceeds(t *testing.T) {
 func TestPutQuery_Non2xxIsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte("forbidden"))
+		if _, err := w.Write([]byte("forbidden")); err != nil {
+			t.Errorf("写响应体失败: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -87,7 +113,9 @@ func TestGetJSON_ReturnsBodyOn2xx(t *testing.T) {
 		if r.Method != http.MethodGet {
 			t.Errorf("expected GET, got %s", r.Method)
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		if _, err := w.Write([]byte(`{"ok":true}`)); err != nil {
+			t.Errorf("写响应体失败: %v", err)
+		}
 	}))
 	defer srv.Close()
 

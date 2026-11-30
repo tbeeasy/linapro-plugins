@@ -1,15 +1,12 @@
-// candidate_poll_test.go 验证需求1.4「简历归属者回填」关键行为（FB-18）：
-//   - loadOwnerMap 按报表「申请」列与 owner_email_column 列建 applicationId→工号 映射；
-//   - loadOwnerMap 的 HR 邮箱查找做 TrimSpace+ToLower 归一化（报表值与配置 key 两侧）；
-//   - loadOwnerMap 在 owner_report_id 未配置、缺「申请」列、缺邮箱列、报表失败时降级返回空 map；
+// candidate_poll_test.go 验证需求1.4「简历归属者」关键行为：
+//   - buildOwnerMap 直接取 basicInfo.owner（优先 employeeId、回退 number），无归属人时降级为空 map；
 //   - collectOwnerBackfill 只补空、不覆写已写过归属者的行。
 //
-// 测试自包含且顺序无关：每个测试自行构造 Moka HTTP 替身与配置，不依赖共享状态。
+// 测试自包含且顺序无关：每个测试自行构造配置与现有行，不依赖共享状态。
 package job
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"lina-plugin-linapro-recruit-pipeline/backend/config"
 	lark "linapro-lark-sdk/larkbitable"
 
 	mokabackend "linapro-moka-recruit/moka"
@@ -40,165 +36,57 @@ func fakeOwnerResolver(employeeNos []string) []string {
 	return ids
 }
 
-// ownerReportResponse 构造一个成功的 owner 报表响应。headers 用 Moka 侧列标题
-// （「申请」+ 默认邮箱列「简历接收邮箱」），dataIndex 用 app/email 便于断言。
-// 每个 row 是 {"app": applicationId, "email": HR 邮箱}。
-func ownerReportResponse(emailTitle string, rows ...map[string]string) string {
-	headers := []map[string]string{
-		{"dataIndex": "app", "title": config.ReportSourceApplicationTitle, "type": "text"},
-		{"dataIndex": "email", "title": emailTitle, "type": "text"},
-	}
-	b, _ := json.Marshal(map[string]any{
-		"code": 200, "msg": "success",
-		"data": map[string]any{"headers": headers, "rows": rows},
-	})
-	return string(b)
-}
-
-// newOwnerReportServer 启动一个只应答 getReportData 的 Moka 替身，返回其 URL。
-func newOwnerReportServer(t *testing.T, body string) string {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != reportDataPath {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
-
-// newOwnerMokaClient 构造指向替身服务的 Moka 客户端。
-func newOwnerMokaClient(baseURL string) *mokabackend.Client {
+// newMokaStubClient 构造指向替身服务的 Moka 客户端。
+func newMokaStubClient(baseURL string) *mokabackend.Client {
 	return mokabackend.NewClient(baseURL, mokabackend.NewBasicAuth(mokabackend.BasicCredential{APIKey: "k"}))
 }
 
-// TestLoadOwnerMap_BuildsApplicationToEmployeeNo 验证正常路径：报表行按「申请」列与
-// 邮箱列建映射，HR 邮箱经 owner_email_mapping 转为工号。
-func TestLoadOwnerMap_BuildsApplicationToEmployeeNo(t *testing.T) {
-	url := newOwnerReportServer(t, ownerReportResponse(
-		"简历接收邮箱",
-		map[string]string{"app": "101", "email": "hr1@x.com"},
-		map[string]string{"app": "102", "email": "hr2@x.com"},
-	))
-	cfg := &config.Config{
-		MokaBaseURL:       url,
-		OwnerReportID:     2001,
-		OwnerEmailColumn:  "简历接收邮箱",
-		OwnerEmailMapping: map[string]string{"hr1@x.com": "GZ001", "hr2@x.com": "GZ002"},
+// TestBuildOwnerMap_FromBasicInfoOwner 验证「简历归属者」工号直接取自 basicInfo.owner：
+// 优先 employeeId、为空时回退 number、无 owner 或 applicationId 非正时跳过。
+func TestBuildOwnerMap_FromBasicInfoOwner(t *testing.T) {
+	apps := []mokabackend.EhrApplication{
+		{BasicInfo: mokabackend.ApplicationBasicInfo{
+			ApplicationID: 101,
+			Owner:         &mokabackend.ApplicationOwner{Number: "OLD", EmployeeID: "GZ001"},
+		}},
+		{BasicInfo: mokabackend.ApplicationBasicInfo{
+			ApplicationID: 102,
+			Owner:         &mokabackend.ApplicationOwner{Number: "GZ002"},
+		}},
+		{BasicInfo: mokabackend.ApplicationBasicInfo{
+			ApplicationID: 103,
+			Owner:         &mokabackend.ApplicationOwner{EmployeeID: "  GZ003  "},
+		}},
+		{BasicInfo: mokabackend.ApplicationBasicInfo{ApplicationID: 104}}, // owner 为 null
+		{BasicInfo: mokabackend.ApplicationBasicInfo{
+			ApplicationID: 0,
+			Owner:         &mokabackend.ApplicationOwner{EmployeeID: "GZ004"},
+		}},
 	}
 
-	got := loadOwnerMap(context.Background(), newOwnerMokaClient(url), cfg)
+	got := buildOwnerMap(apps)
 
-	if len(got) != 2 {
-		t.Fatalf("期望 2 条映射, got %d (%v)", len(got), got)
+	want := map[string]string{"101": "GZ001", "102": "GZ002", "103": "GZ003"}
+	if len(got) != len(want) {
+		t.Fatalf("映射条数: got=%d want=%d (%v)", len(got), len(want), got)
 	}
-	if got["101"] != "GZ001" {
-		t.Fatalf("applicationId=101 工号: got=%q want=GZ001", got["101"])
-	}
-	if got["102"] != "GZ002" {
-		t.Fatalf("applicationId=102 工号: got=%q want=GZ002", got["102"])
-	}
-}
-
-// TestLoadOwnerMap_EmailNormalization 验证邮箱归一化：报表值带大小写与前后空格时，
-// 仍能命中 owner_email_mapping（配置 key 在 loadSysConfig 侧已归一化，此处直接给小写 key）。
-// 同时验证未配映射的邮箱被跳过（降级，不阻断其余行）。
-func TestLoadOwnerMap_EmailNormalization(t *testing.T) {
-	url := newOwnerReportServer(t, ownerReportResponse(
-		"简历接收邮箱",
-		map[string]string{"app": "201", "email": "  HR1@X.CoM  "}, // 大小写 + 空格 → 应归一化命中
-		map[string]string{"app": "202", "email": "unknown@x.com"}, // 未配映射 → 跳过
-		map[string]string{"app": "203", "email": ""},              // 邮箱为空 → 跳过
-	))
-	cfg := &config.Config{
-		MokaBaseURL:       url,
-		OwnerReportID:     2001,
-		OwnerEmailColumn:  "简历接收邮箱",
-		OwnerEmailMapping: map[string]string{"hr1@x.com": "GZ001"},
-	}
-
-	got := loadOwnerMap(context.Background(), newOwnerMokaClient(url), cfg)
-
-	if len(got) != 1 {
-		t.Fatalf("期望 1 条映射（仅归一化命中的那条）, got %d (%v)", len(got), got)
-	}
-	if got["201"] != "GZ001" {
-		t.Fatalf("大小写/空格邮箱应归一化命中: got=%q want=GZ001", got["201"])
+	for appID, empNo := range want {
+		if got[appID] != empNo {
+			t.Fatalf("applicationId=%s 工号: got=%q want=%q", appID, got[appID], empNo)
+		}
 	}
 }
 
-// TestLoadOwnerMap_MissingColumnsDegrade 验证缺列降级：报表缺「申请」列或缺配置的 HR 邮箱列时
-// 返回空 map（记 warning），不阻断轮询。
-func TestLoadOwnerMap_MissingColumnsDegrade(t *testing.T) {
-	// 缺邮箱列：报表邮箱列标题与 owner_email_column 配置不一致。
-	t.Run("缺HR邮箱列", func(t *testing.T) {
-		url := newOwnerReportServer(t, ownerReportResponse(
-			"另一个邮箱列", map[string]string{"app": "301", "email": "hr1@x.com"},
-		))
-		cfg := &config.Config{
-			MokaBaseURL:       url,
-			OwnerReportID:     2001,
-			OwnerEmailColumn:  "简历接收邮箱", // 报表中不存在
-			OwnerEmailMapping: map[string]string{"hr1@x.com": "GZ001"},
-		}
-		if got := loadOwnerMap(context.Background(), newOwnerMokaClient(url), cfg); len(got) != 0 {
-			t.Fatalf("缺邮箱列应降级返回空 map, got %v", got)
-		}
+// TestBuildOwnerMap_EmptyOwner 验证全部申请都没有归属人时返回空 map（而非 nil 之外的异常），
+// 调用方据此跳过人员列。
+func TestBuildOwnerMap_EmptyOwner(t *testing.T) {
+	got := buildOwnerMap([]mokabackend.EhrApplication{
+		{BasicInfo: mokabackend.ApplicationBasicInfo{ApplicationID: 201}},
+		{BasicInfo: mokabackend.ApplicationBasicInfo{ApplicationID: 202, Owner: &mokabackend.ApplicationOwner{}}},
 	})
-
-	// 缺「申请」列：headers 中没有 join 键列。
-	t.Run("缺申请列", func(t *testing.T) {
-		headers := []map[string]string{{"dataIndex": "email", "title": "简历接收邮箱", "type": "text"}}
-		b, _ := json.Marshal(map[string]any{
-			"code": 200, "msg": "success",
-			"data": map[string]any{"headers": headers, "rows": []map[string]string{{"email": "hr1@x.com"}}},
-		})
-		url := newOwnerReportServer(t, string(b))
-		cfg := &config.Config{
-			MokaBaseURL:       url,
-			OwnerReportID:     2001,
-			OwnerEmailColumn:  "简历接收邮箱",
-			OwnerEmailMapping: map[string]string{"hr1@x.com": "GZ001"},
-		}
-		if got := loadOwnerMap(context.Background(), newOwnerMokaClient(url), cfg); len(got) != 0 {
-			t.Fatalf("缺「申请」列应降级返回空 map, got %v", got)
-		}
-	})
-}
-
-// TestLoadOwnerMap_SkipsWhenUnconfigured 验证 owner_report_id 未配置或 owner_email_mapping 为空时
-// 直接返回空 map，且**不发起任何网络调用**（替身对任何请求返回 500，被调用即失败可见）。
-func TestLoadOwnerMap_SkipsWhenUnconfigured(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		t.Errorf("未配置时不应发起 GetReportData 调用")
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	t.Cleanup(srv.Close)
-	client := newOwnerMokaClient(srv.URL)
-
-	t.Run("owner_report_id未配置", func(t *testing.T) {
-		cfg := &config.Config{
-			MokaBaseURL:       srv.URL,
-			OwnerEmailColumn:  "简历接收邮箱",
-			OwnerEmailMapping: map[string]string{"hr1@x.com": "GZ001"},
-		}
-		if got := loadOwnerMap(context.Background(), client, cfg); len(got) != 0 {
-			t.Fatalf("owner_report_id 未配置应返回空 map, got %v", got)
-		}
-	})
-
-	t.Run("owner_email_mapping未配置", func(t *testing.T) {
-		cfg := &config.Config{
-			MokaBaseURL:      srv.URL,
-			OwnerReportID:    2001,
-			OwnerEmailColumn: "简历接收邮箱",
-		}
-		if got := loadOwnerMap(context.Background(), client, cfg); len(got) != 0 {
-			t.Fatalf("owner_email_mapping 未配置应返回空 map, got %v", got)
-		}
-	})
+	if len(got) != 0 {
+		t.Fatalf("无归属人时应返回空 map, got %v", got)
+	}
 }
 
 // TestCollectOwnerBackfill_OnlyFillsEmpty 验证回填「只补空、不覆写」：
@@ -400,7 +288,7 @@ func TestCollectAcceptTimes_MaxRecommendedTime(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	got := collectAcceptTimes(context.Background(), newOwnerMokaClient(srv.URL), []int64{101, 102, 103})
+	got := collectAcceptTimes(context.Background(), newMokaStubClient(srv.URL), []int64{101, 102, 103})
 
 	if len(got) != 1 {
 		t.Fatalf("仅 101 有有效 accept, 期望 1 条, got %d (%v)", len(got), got)
@@ -424,7 +312,7 @@ func TestCollectAcceptTimes_EmptyIDs(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	t.Cleanup(srv.Close)
-	if got := collectAcceptTimes(context.Background(), newOwnerMokaClient(srv.URL), nil); got != nil {
+	if got := collectAcceptTimes(context.Background(), newMokaStubClient(srv.URL), nil); got != nil {
 		t.Fatalf("空列表应返回 nil, got %v", got)
 	}
 }
@@ -435,7 +323,7 @@ func TestCollectAcceptTimes_ErrorDegrades(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	t.Cleanup(srv.Close)
-	if got := collectAcceptTimes(context.Background(), newOwnerMokaClient(srv.URL), []int64{101}); got != nil {
+	if got := collectAcceptTimes(context.Background(), newMokaStubClient(srv.URL), []int64{101}); got != nil {
 		t.Fatalf("失败应降级返回 nil, got %v", got)
 	}
 }

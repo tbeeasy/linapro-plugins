@@ -1,3 +1,8 @@
+// 本文件封装 Moka 应聘记录相关接口：ehrApplications 拉取（含 basicInfo、jobInfo、
+// interviewInfo 投影）、推进阶段、面试信息与处理结果查询。共享库只做请求组装与
+// 反序列化投影，不做业务拼接或裁剪；Moka 字段类型与文档不一致时用本文件内的容错
+// 类型解析，避免单个字段形态变化导致整页解析失败。
+
 package moka
 
 import (
@@ -20,6 +25,17 @@ const (
 
 // HandleResultAccept 是 get_handle_Result 中「通过」的处理结果枚举值。
 const HandleResultAccept = "accept"
+
+// basicInfo.sourceType 的取值（Moka 整数枚举，以字符串承载）。
+// 与 HandleResultAccept 同口径：共享库只声明枚举取值，语义到展示文案的映射由调用方负责。
+const (
+	// SourceTypeSearch 主动搜索。
+	SourceTypeSearch = "1"
+	// SourceTypeApply 主动投递。
+	SourceTypeApply = "2"
+	// SourceTypeReferral 人才推荐。
+	SourceTypeReferral = "3"
+)
 
 // InterviewType 是面试方式的命名类型，取自 Moka `interviewInfo.interviewType`
 // 字符串枚举。用于集中管理判定「是否视频面试」的枚举语义，避免硬编码字符串。
@@ -66,6 +82,7 @@ type ApplicationBasicInfo struct {
 	AcademicDegree string            `json:"academicDegree"` // 学历
 	LastSchool     string            `json:"lastSchool"`     // 毕业院校
 	SourceName     string            `json:"sourceName"`     // 简历来源
+	SourceType     flexNumberString  `json:"sourceType"`     // 简历来源类型（1 主动搜索、2 主动投递、3 人才推荐；缺失时为空串）
 	ResumeURL      string            `json:"resumeUrl"`      // 简历文件下载链接（48h 有效）
 	ResumeKey      string            `json:"resumeKey"`      // 简历文件 key
 	AppliedAt      string            `json:"appliedAt"`      // 申请时间（ISO 8601）
@@ -109,7 +126,11 @@ type InterviewerFeedback struct {
 // interview-information 接口的返回值覆盖。
 // InterviewerFeedbacks 承载该轮次全部面试官（一轮可能多名），面试官工号由
 // InterviewerEmployeeNos 汇总提取，用于人员字段按工号解析。
+// GroupInterviewID 是 Moka 内全局唯一的面试标识；同一申请同一轮次可能有多条面试
+// （如两名面试官各面一场「一面」），轮次名不足以区分，调用方应以它定位单条面试。
+// 缺失或为 null 时为零值 0。
 type InterviewRound struct {
+	GroupInterviewID     int64                 `json:"groupInterviewId"`
 	Round                int                   `json:"round"`
 	RoundName            string                `json:"roundName"`
 	InterviewType        InterviewType         `json:"interviewType"`
@@ -139,10 +160,48 @@ func (r InterviewRound) InterviewerEmployeeNos() []string {
 	return nos
 }
 
+// JobRank 是 jobInfo.jobRanksInfo 的单个岗位级别条目。
+// Level 文档标注为 string、生产实测为数字，故用 flexNumberString 容错解析，
+// 调用方通过 Level.String() 以字符串读取。
+type JobRank struct {
+	Name  string           `json:"name"`  // 级别名称
+	Type  string           `json:"type"`  // 级别类型
+	Level flexNumberString `json:"level"` // 级别等级
+}
+
+// JobInfo 是 ehrApplications 返回体内 jobInfo 的岗位信息投影，只保留岗位名称与岗位级别。
+// jobInfo 缺失或为 null、jobRanksInfo 为 null 或空数组时保持零值，不视为错误。
+type JobInfo struct {
+	Title        string    `json:"title"`        // 岗位名称
+	JobRanksInfo []JobRank `json:"jobRanksInfo"` // 岗位级别列表
+}
+
+// RankNames 返回岗位级别名称（jobRanksInfo[].name），按出现顺序去重、跳过空名称；
+// 无级别时返回 nil。名称拼接等展示规则由调用方决定，共享库不做拼接。
+func (j JobInfo) RankNames() []string {
+	var (
+		seen  = make(map[string]struct{}, len(j.JobRanksInfo))
+		names []string
+	)
+	for _, rank := range j.JobRanksInfo {
+		name := strings.TrimSpace(rank.Name)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
 // EhrApplication 是 ehrApplications 响应列表的单个候选人条目。
 // InterviewInfo 用 interviewRounds 容错解析（可能是 null、单对象或数组）。
 type EhrApplication struct {
 	BasicInfo     ApplicationBasicInfo `json:"basicInfo"`
+	JobInfo       JobInfo              `json:"jobInfo"`
 	InterviewInfo interviewRounds      `json:"interviewInfo"`
 }
 
@@ -319,8 +378,8 @@ type HandleResult struct {
 	CandidateID   int64  `json:"candidateId"`   // 候选人 ID
 	Email         string `json:"email"`         // 处理人邮箱
 	HandleResult  string `json:"handleResult"`  // 处理结果（accept/reject）
-	// HandleTime 生产实测为 "2026-09-20 21:51:43" 形式的日期字符串（文档标注为时间戳），
-	// 故用 flexNumberString 容错解析，避免整体 Unmarshal 失败。当前仅诊断用，不参与回填。
+	// HandleTime 生产实测为 "2026-09-20 21:51:43" 形式的无时区日期字符串（文档标注为时间戳），
+	// 故用 flexNumberString 容错解析，避免整体 Unmarshal 失败；时区解释由调用方负责。
 	HandleTime      flexNumberString `json:"handleTime"`      // 处理时间（字符串日期，如 "2026-09-20 21:51:43"）
 	StageID         int64            `json:"stageId"`         // 处理所在阶段 ID
 	StageType       int              `json:"stageType"`       // 处理所在阶段类型
@@ -333,15 +392,20 @@ type getHandleResultEnvelope struct {
 	Data []HandleResult `json:"data"`
 }
 
-// GetHandleResult 查询给定 application 列表的处理结果，用于取回 accept/reject 与推荐时间。
-// 该接口 code=0 为成功（与 GetInterviewInformation 一致）。applicationIDs 为空时直接返回空切片，不发请求。
-func (c *Client) GetHandleResult(ctx context.Context, applicationIDs []int64) ([]HandleResult, error) {
+// GetHandleResult 查询给定 application 列表的处理结果，用于取回 accept/reject、处理时间与推荐时间。
+// applicationIDs 对应请求体 applicationIdList，为必填；为空时直接返回空切片，不发请求。
+// stageIDs 对应请求体 stageIdList，是可选的阶段过滤：非空时透传，为空时不携带该键；
+// 阶段过滤语义完全由 Moka 服务端解释，本方法不在本地按阶段过滤或合并结果。
+// 该接口 code=0 为成功（与 GetInterviewInformation 一致）。
+func (c *Client) GetHandleResult(ctx context.Context, applicationIDs, stageIDs []int64) ([]HandleResult, error) {
 	if len(applicationIDs) == 0 {
 		return nil, nil
 	}
-	body, err := json.Marshal(map[string]any{
-		"applicationIdList": applicationIDs,
-	})
+	payload := map[string]any{"applicationIdList": applicationIDs}
+	if len(stageIDs) > 0 {
+		payload["stageIdList"] = stageIDs
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, gerror.Wrap(err, "moka-recruit: 序列化 get_handle_Result 请求体失败")
 	}

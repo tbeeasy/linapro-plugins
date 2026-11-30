@@ -9,18 +9,13 @@ import (
 	lark "linapro-lark-sdk/larkbitable"
 
 	larkbitablesdk "github.com/larksuite/oapi-sdk-go/v3/service/bitable/v1"
+
+	mokabackend "linapro-moka-recruit/moka"
 )
 
-// asString 从写路径的 lark.WriteRow 值（any）取字符串：WriteRow 在 typeFields 前承载的是
-// 插件构造的字符串值，命中 string 直接取用、其余类型（防御性）返回空串。用于把写行里的某列
-// 值当键使用的场景（如 mergeReportCreates 按 applicationId 合并）。读路径的 lark.Row 值恒为
-// string，无需本函数。
-func asString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return ""
-}
+// beijingLocation 是北京时间（固定 +08:00，无夏令时）。Moka 的无时区日期字符串
+// （如 get_handle_Result 的 handleTime）与「昨日 0 点」窗口统一按此时区解释。
+var beijingLocation = time.FixedZone("CST", 8*3600)
 
 // typeFields 把承载字符串值的 lark.WriteRow 按飞书列类型就地转成强类型，供共享库 verbatim 序列化：
 //   - TypeDateTime → int64 毫秒（ParseEpochMillisUTC，ISO 无时区按 UTC、带 Z 按绝对时刻）；
@@ -96,7 +91,53 @@ func formatMokaTimestampRange(start, end time.Time) (startStr, endStr string) {
 
 // yesterdayStartInBeijing 计算北京时间的昨日 0 点。
 func yesterdayStartInBeijing(now time.Time) time.Time {
-	loc := time.FixedZone("CST", 8*3600)
-	n := now.In(loc)
-	return time.Date(n.Year(), n.Month(), n.Day()-1, 0, 0, 0, 0, loc)
+	n := now.In(beijingLocation)
+	return time.Date(n.Year(), n.Month(), n.Day()-1, 0, 0, 0, 0, beijingLocation)
+}
+
+// joinContact 按「电话 / 邮箱」拼接候选人联系方式，任一侧为空时只取另一侧，两侧都空返回空串。
+// 候选人决策表与报表评分表共用同一格式。
+func joinContact(phone, email string) string {
+	switch {
+	case phone == "":
+		return email
+	case email == "":
+		return phone
+	default:
+		return phone + " / " + email
+	}
+}
+
+// applicationOwnerEmployeeNo 返回申请的简历归属人工号，取自 basicInfo.owner。
+// Moka 在 owner 下同时返回 employeeId 与 number（同值、均为工号），优先取 employeeId、
+// 为空时回退 number；owner 为 null 或无工号时返回空串。共享库只做字段投影，
+// 「取哪个字段、如何降级」的取值口径由这里决定。
+func applicationOwnerEmployeeNo(app mokabackend.EhrApplication) string {
+	owner := app.BasicInfo.Owner
+	if owner == nil {
+		return ""
+	}
+	if no := strings.TrimSpace(owner.EmployeeID); no != "" {
+		return no
+	}
+	return strings.TrimSpace(owner.Number)
+}
+
+// buildOwnerMap 按本轮 EhrApplications 返回的 basicInfo.owner 建「applicationId → 归属人工号」映射，
+// 供「简历归属者」「招聘HR」两个人员列取值。applicationId 非正或无工号的申请跳过。
+// 不再依赖 owner 报表与邮箱映射：工号直接来自接口，省一次 GetReportData。
+func buildOwnerMap(apps []mokabackend.EhrApplication) map[string]string {
+	ownerMap := make(map[string]string, len(apps))
+	for _, app := range apps {
+		empNo := applicationOwnerEmployeeNo(app)
+		if empNo == "" {
+			continue
+		}
+		id := app.BasicInfo.ApplicationID
+		if id <= 0 {
+			continue
+		}
+		ownerMap[strconv.FormatInt(id, 10)] = empNo
+	}
+	return ownerMap
 }
