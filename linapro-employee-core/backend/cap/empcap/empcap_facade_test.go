@@ -2,6 +2,7 @@ package empcap
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -268,5 +269,33 @@ func TestLarkUserIDResolverByAppUnbound(t *testing.T) {
 	BindEmployeeService(nil)
 	if _, err := LarkUserIDResolverByApp(context.Background(), "a_app"); err == nil {
 		t.Fatal("未绑定时应返回错误而不是空索引")
+	}
+}
+
+// TestBindEmployeeSyncer 验证单员工同步的绑定门面：未绑定时返回服务不可用，
+// 绑定后原样透传输入与结果，清空后再次回到未绑定。
+func TestBindEmployeeSyncer(t *testing.T) {
+	defer BindEmployeeSyncer(boundEmployeeSyncer) // restore process-global binding
+
+	BindEmployeeSyncer(nil)
+	if _, err := SyncEmployeeByLarkOpenID(context.Background(), SyncEmployeeInput{OpenID: "ou_1"}); !errors.Is(err, ErrServiceUnbound) {
+		t.Fatalf("未绑定时应返回服务不可用，got %v", err)
+	}
+
+	var received SyncEmployeeInput
+	BindEmployeeSyncer(func(_ context.Context, in SyncEmployeeInput) (*SyncedEmployee, error) {
+		received = in
+		return &SyncedEmployee{Employee: &Employee{EmpID: 7}, LarkUserID: in.UserID}, nil
+	})
+	in := SyncEmployeeInput{LarkAppID: "cli_a", OpenID: "ou_1", UserID: "uid_1", EmployeeNo: "GZ000001"}
+	got, err := SyncEmployeeByLarkOpenID(context.Background(), in)
+	if err != nil {
+		t.Fatalf("SyncEmployeeByLarkOpenID: %v", err)
+	}
+	if received != in {
+		t.Fatalf("输入应原样透传: got %+v want %+v", received, in)
+	}
+	if got == nil || got.Employee == nil || got.Employee.EmpID != 7 || got.LarkUserID != "uid_1" {
+		t.Fatalf("结果应原样返回: %+v", got)
 	}
 }

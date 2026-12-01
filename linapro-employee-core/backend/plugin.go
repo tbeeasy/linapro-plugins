@@ -1,15 +1,15 @@
 // Package backend 把 linapro-employee-core 数据源插件装配进宿主机插件注册表。
-// 它将员工写入网关服务和员工 JWT 密钥提供方绑定到 empcap 门面
+// 它将员工写入网关服务、员工 JWT 密钥提供方与单员工同步入口绑定到 empcap 门面
 // （供考勤/问卷通过 go.mod replace 消费），然后注册员工登录/身份路由
 // 以及 Moka 驱动的全量同步 cron 任务。
 package backend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
+	"lina-core/pkg/bizerr"
 	"lina-core/pkg/logger"
 	"lina-core/pkg/plugin/pluginhost"
 	pluginemployeecore "lina-plugin-linapro-employee-core"
@@ -19,7 +19,6 @@ import (
 	"lina-plugin-linapro-employee-core/backend/internal/lark"
 	employeesvc "lina-plugin-linapro-employee-core/backend/internal/service/employee"
 	loginsvc "lina-plugin-linapro-employee-core/backend/internal/service/login"
-	"lina-plugin-linapro-employee-core/backend/internal/sync"
 	"linapro-lark-sdk/larkcontact"
 
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -31,11 +30,11 @@ const pluginID = "linapro-employee-core"
 // empJWTSecretKey 是独立的员工 JWT 签名密钥配置键。
 const empJWTSecretKey = "plugin.linapro-employee-core.emp_jwt_secret"
 
-// deptTenantMapKey 是保存 Moka 顶层部门名 → tenant_id JSON 映射的 sys_config 键，
-// 供全量同步任务使用。键为 Moka 完整部门路径（如
-// "广州星嘉/公共部门/总经办/CEO"）第一个 "/" 之前的顶层部门名（"广州星嘉"），
-// 而非部门 ID。
-const deptTenantMapKey = "plugin.linapro-employee-core.dept_tenant_map"
+// companyTenantMapKey 是保存「公司名 → tenant_id」JSON 映射的 sys_config 键，
+// 供全量同步与单员工同步共用。键为 Moka 完整部门路径（如
+// "广州星嘉/公共部门/总经办/CEO"）的第一段（"广州星嘉"）——Moka 没有独立的
+// 公司字段，公司名只存在于部门路径第一段；不是部门 ID。
+const companyTenantMapKey = "plugin.linapro-employee-core.company_tenant_map"
 
 // syncIntervalKey 是同步周期配置键。
 const syncIntervalKey = "plugin.linapro-employee-core.sync_interval_minutes"
@@ -102,6 +101,17 @@ func registerRoutes(_ context.Context, registrar pluginhost.HTTPRegistrar) error
 	hostConfig := services.HostConfig()
 	empcap.BindTokenSecretProvider(func(ctx context.Context) (string, error) {
 		return hostConfig.String(ctx, empJWTSecretKey, "")
+	})
+
+	// 单员工同步（正式考勤 W9 入职事件的前置）：每次调用现读配置装配 Syncer，
+	// 因此后台改配置无需重启。装配失败按不可重试错误返回——缺凭据、缺映射这类
+	// 配置缺口重投事件不会变好，交给运维看日志修配置。
+	empcap.BindEmployeeSyncer(func(ctx context.Context, in empcap.SyncEmployeeInput) (*empcap.SyncedEmployee, error) {
+		syncer, companyMap, err := buildSyncRuntime(ctx, hostConfig)
+		if err != nil {
+			return nil, bizerr.WrapCode(err, empcap.CodeEmployeeSyncUnavailable)
+		}
+		return syncer.SyncOne(ctx, companyMap, in.LarkAppID, in)
 	})
 
 	loginService := loginsvc.New(sharedEmployee, lark.NewProvider(), lark.NewCredentialLoader(hostConfig))
@@ -207,50 +217,24 @@ func registerSyncJob(ctx context.Context, registrar pluginhost.JobsRegistrar) er
 	)
 }
 
-// runSync 执行一次完整同步周期。它从 sys_config 读取 dept_tenant_map，
-// 为 Moka 和飞书 fetcher 构造适配器并运行 syncer。cron 任务与
-// （未来的）手动触发都会调用它。
+// runSync 执行一次完整同步周期。它经 buildSyncRuntime 现读配置装配 Syncer，
+// 因此后台改配置无需重启；同步总开关在运行期被关闭时本轮直接跳过。
+// cron 任务与（未来的）手动触发都会调用它。
 func runSync(ctx context.Context, registrar pluginhost.JobsRegistrar) error {
 	services := registrar.Services()
 	if services == nil || services.HostConfig() == nil {
 		return gerror.New("员工目录同步: 宿主服务不可用")
 	}
-	hc := services.HostConfig()
-	sc := hc.SysConfig()
-	if sc == nil {
-		return gerror.New("员工目录同步: sys_config 能力不可用")
-	}
 
-	info, err := sc.Get(ctx, deptTenantMapKey)
+	syncer, companyMap, err := buildSyncRuntime(ctx, services.HostConfig())
 	if err != nil {
-		return gerror.Wrapf(err, "员工目录同步: 读取配置 %s 失败", deptTenantMapKey)
+		return err
 	}
-	if info == nil || info.Value == "" {
-		return gerror.Newf("员工目录同步: %s 为空 — 中止", deptTenantMapKey)
-	}
-	var deptTenantMap map[string]int
-	if err := json.Unmarshal([]byte(info.Value), &deptTenantMap); err != nil {
-		return gerror.Wrapf(err, "员工目录同步: 解析配置 %s 失败", deptTenantMapKey)
+	if !syncer.SyncEnabled() {
+		logger.Infof(ctx, "员工目录同步: %s=false，跳过本轮", syncEnabledKey)
+		return nil
 	}
 
-	logger.Debugf(ctx, "sys_config表获取的deptTenantMap:%+v", deptTenantMap)
-
-	// 生产 MokaFetcher 适配器：从宿主机配置读取 Moka 凭据并包装 *hcm.Client，
-	// 把 hcm.HCMEmployee 转换为 sync.MokaEmployee。
-	mokaFetcher, err := newMokaFetcher(ctx, hc)
-	if err != nil {
-		return gerror.Wrap(err, "员工目录同步: 构建Moka数据源失败")
-	}
-
-	// 生产 LarkAppFetcher 适配器：lark_apps 中每个已配置的 lark_app_id
-	// 对应一个。每个都枚举该飞书企业本租户的通讯录，
-	// 使跨企业员工得到每个应用各一行的 lark_identity。
-	larkFetchers, err := newLarkFetchers(ctx, hc)
-	if err != nil {
-		return gerror.Wrap(err, "员工目录同步: 构建飞书数据源失败")
-	}
-
-	syncer := sync.NewSyncer(sharedEmployee, mokaFetcher, larkFetchers)
-	_, err = syncer.RunFullSync(ctx, deptTenantMap)
+	_, err = syncer.RunFullSync(ctx, companyMap)
 	return err
 }

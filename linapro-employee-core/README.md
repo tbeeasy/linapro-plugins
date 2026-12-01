@@ -24,9 +24,16 @@ not touch business tables.
   Employee JWT uses an independent signing key, 2h TTL, no refresh. `EmpAuth()`
   verifies the token and re-checks `status` on every request, injecting
   `EmpContext{EmpID, TenantID}`.
-- **Directory sync job** — pulls all employees from Moka, maps the top-level
-  department to a tenant, then matches each configured Lark app's contacts by
-  employee number to fill `lark_identity`, and reconciles departures.
+- **Directory sync job** — pulls all employees from Moka, maps the company (the
+  first segment of the Moka department path) to a tenant, then matches each
+  configured Lark app's contacts by employee number to fill `lark_identity`, and
+  reconciles departures.
+- **Single-employee sync** — `empcap.SyncEmployeeByLarkOpenID` back-fills one
+  employee on demand (for example a Lark contact onboarding event) instead of
+  waiting for the hourly job: fetch by employee number from Moka, map company →
+  tenant, upsert the profile and this app's own identity. It deliberately skips
+  departure reconciliation, assoc identities and other apps' identities — those
+  stay with the full sync.
 - **`cap/empcap`** — the public contract other source plugins import via a
   go.mod `replace` directive: `EmpAuth()`, `EmpContext`, batch employee reads,
   person-field `open_id` resolution, and own-only push addressing.
@@ -47,7 +54,7 @@ not touch business tables.
 | `plugin.linapro-employee-core.emp_jwt_secret` | Employee JWT signing key; login and `EmpAuth` fail closed when missing |
 | `plugin.linapro-employee-core.moka.*` | Moka HCM credentials used by the sync job |
 | `plugin.linapro-employee-core.sync_interval_minutes` | Minute of each hour at which the sync job runs (default `0`) |
-| sys_config `plugin.linapro-employee-core.dept_tenant_map` | JSON `{"top-level department name": tenant_id}`; sync aborts when empty |
+| sys_config `plugin.linapro-employee-core.company_tenant_map` | JSON `{"company name": tenant_id}`; the key is the first segment of the Moka department path (Moka has no separate company field). Shared by the full and the single-employee sync; sync aborts when empty |
 
 `lark_apps` holds two kinds of apps, told apart by `identity_app_id`:
 

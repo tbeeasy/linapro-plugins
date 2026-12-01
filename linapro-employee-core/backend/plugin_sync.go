@@ -5,9 +5,11 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/gogf/gf/v2/errors/gerror"
 
+	"lina-core/pkg/logger"
 	"lina-core/pkg/plugin/capability/hostconfigcap"
 	"lina-plugin-linapro-employee-core/backend/internal/lark"
 	"lina-plugin-linapro-employee-core/backend/internal/sync"
@@ -41,17 +43,41 @@ func (a *mokaFetcherAdapter) ListAllEmployees(ctx context.Context) ([]sync.MokaE
 	}
 	out := make([]sync.MokaEmployee, 0, len(hcmEmployees))
 	for _, e := range hcmEmployees {
-		out = append(out, sync.MokaEmployee{
-			EmployeeNo:       e.EmployeeNo,
-			Realname:         e.Realname,
-			Department:       e.Department,
-			OnBoardingDate:   e.OnBoardingDate,
-			EndProbationDate: e.EndProbationDate,
-			LeaveDate:        e.LeaveDate,
-			Status:           e.Status,
-		})
+		out = append(out, toMokaEmployee(e))
 	}
 	return out, nil
+}
+
+// ListEmployee 按工号精确查询一名员工（单员工同步使用）。
+// PageSize=1 即够：工号全公司唯一，按工号过滤最多命中一条；
+// Moka 侧查不到该工号时返回 (nil, nil)。
+func (a *mokaFetcherAdapter) ListEmployee(ctx context.Context, employeeNo string) (*sync.MokaEmployee, error) {
+	list, _, err := a.client.ListEmployees(ctx, hcm.EmployeeQuery{
+		PageNum:     1,
+		PageSize:    1,
+		EmployeeNos: []string{employeeNo},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	me := toMokaEmployee(list[0])
+	return &me, nil
+}
+
+// toMokaEmployee 把共享库的 HCMEmployee 映射为 sync 包的 MokaEmployee。
+func toMokaEmployee(e hcm.HCMEmployee) sync.MokaEmployee {
+	return sync.MokaEmployee{
+		EmployeeNo:       e.EmployeeNo,
+		Realname:         e.Realname,
+		Department:       e.Department,
+		OnBoardingDate:   e.OnBoardingDate,
+		EndProbationDate: e.EndProbationDate,
+		LeaveDate:        e.LeaveDate,
+		Status:           e.Status,
+	}
 }
 
 // newMokaFetcher 从宿主配置读取 Moka HCM 凭证并返回生产用 MokaFetcher 适配器。
@@ -136,6 +162,73 @@ func (a *larkAppFetcherAdapter) ListUsers(ctx context.Context) ([]sync.LarkUser,
 		})
 	}
 	return users, nil
+}
+
+// -- 同步装配 -----------------------------------------------------------------
+
+// buildSyncRuntime 读取本插件全部同步配置，构造一次同步用的 Syncer 与
+// 「公司名 → tenant_id」映射。每小时全量同步与单员工同步共用它，且每次调用都
+// 重新读取配置，因此后台改配置无需重启即可生效。
+//
+// sync_enabled=false 时返回 SyncEnabled()==false 的 Syncer 且不再读取其余配置：
+// 全量任务据此跳过本轮，单员工同步据此直接返回不可重试错误。其余配置
+// （公司映射、Moka 凭据、lark_apps）缺失或非法一律返回错误，不返回半份配置。
+func buildSyncRuntime(
+	ctx context.Context,
+	hc hostconfigcap.Service,
+) (*sync.Syncer, map[string]int, error) {
+	enabled, err := hc.Bool(ctx, syncEnabledKey, true)
+	if err != nil {
+		return nil, nil, gerror.Wrapf(err, "员工目录同步: 读取配置 %s 失败", syncEnabledKey)
+	}
+	if !enabled {
+		return sync.NewSyncer(sharedEmployee, nil, nil, false), nil, nil
+	}
+
+	companyMap, err := loadCompanyTenantMap(ctx, hc)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 生产 MokaFetcher 适配器：从宿主机配置读取 Moka 凭据并包装 *hcm.Client，
+	// 把 hcm.HCMEmployee 转换为 sync.MokaEmployee。
+	mokaFetcher, err := newMokaFetcher(ctx, hc)
+	if err != nil {
+		return nil, nil, gerror.Wrap(err, "员工目录同步: 构建Moka数据源失败")
+	}
+
+	// 生产 LarkAppFetcher 适配器：lark_apps 中每个身份应用对应一个。每个都枚举
+	// 该飞书企业本租户的通讯录，使跨企业员工得到每个应用各一行的 lark_identity。
+	larkFetchers, err := newLarkFetchers(ctx, hc)
+	if err != nil {
+		return nil, nil, gerror.Wrap(err, "员工目录同步: 构建飞书数据源失败")
+	}
+
+	return sync.NewSyncer(sharedEmployee, mokaFetcher, larkFetchers, true), companyMap, nil
+}
+
+// loadCompanyTenantMap 从 sys_config 读取并解析「公司名 → tenant_id」映射。
+// 键缺失或为空时返回错误（中止同步，不静默空跑）。
+func loadCompanyTenantMap(ctx context.Context, hc hostconfigcap.Service) (map[string]int, error) {
+	sc := hc.SysConfig()
+	if sc == nil {
+		return nil, gerror.New("员工目录同步: sys_config 能力不可用")
+	}
+
+	info, err := sc.Get(ctx, companyTenantMapKey)
+	if err != nil {
+		return nil, gerror.Wrapf(err, "员工目录同步: 读取配置 %s 失败", companyTenantMapKey)
+	}
+	if info == nil || info.Value == "" {
+		return nil, gerror.Newf("员工目录同步: %s 为空 — 中止", companyTenantMapKey)
+	}
+	var companyMap map[string]int
+	if err = json.Unmarshal([]byte(info.Value), &companyMap); err != nil {
+		return nil, gerror.Wrapf(err, "员工目录同步: 解析配置 %s 失败", companyTenantMapKey)
+	}
+
+	logger.Debugf(ctx, "sys_config 获取的公司→租户映射: %+v", companyMap)
+	return companyMap, nil
 }
 
 // newLarkFetchers 从 lark_apps 配置为每个应用构造一个 LarkAppFetcher。

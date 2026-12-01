@@ -54,6 +54,12 @@
           },
           "invalid": {
             "parameter": "编辑参数不合法"
+          },
+          "sync": {
+            "not": {
+              "ready": "员工尚未同步就绪，请稍后重试"
+            },
+            "unavailable": "员工同步不可用"
           }
         }
       }

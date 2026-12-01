@@ -9,7 +9,8 @@
 - **部门归属**：保留表与读模型，但目前不写入数据，预留给将来的部门数据来源。
 - **写入网关**：`UpsertEmployee`、`MarkDeparted`、`UpsertLarkIdentity`。员工表与身份映射表的所有写入都经此网关。
 - **登录与会话**：`POST /emp/login`（飞书 code 换票，未登记或已离职的员工一律拒绝，不自动建档）与`GET /emp/me`。员工 JWT 使用独立签名密钥，有效期 2 小时，无刷新。`EmpAuth()`每请求验签并重新校验`status`，注入`EmpContext{EmpID, TenantID}`。
-- **目录同步任务**：从 Moka 拉取全部员工，按顶层部门映射到租户；再按工号匹配每个已配置飞书应用的通讯录写入`lark_identity`，并对账离职。
+- **目录同步任务**：从 Moka 拉取全部员工，按公司（Moka 部门路径的第一段）映射到租户；再按工号匹配每个已配置飞书应用的通讯录写入`lark_identity`，并对账离职。
+- **单员工同步**：`empcap.SyncEmployeeByLarkOpenID` 按需补录单个员工（例如飞书通讯录成员入职事件），不必等每小时任务——按工号从 Moka 取一名员工、把公司映射到租户、覆盖档案并写本应用自己的身份映射。它刻意不做离职对账、关联组织（assoc）身份与其他飞书应用的身份，这些仍归全量同步。
 - **`cap/empcap`**：其他源码插件通过 go.mod`replace`引入的公开契约，包括`EmpAuth()`、`EmpContext`、员工批量读取、人员字段`open_id`解析与仅限`own`身份的推送寻址。
 - **后台「通讯录管理 → 员工列表」**：分页查看同步落库的员工花名册（含离职），并排查「某人为什么登录不了 / 收不到推送」。可编辑的只有同步不写的字段：手工绑定/解绑飞书身份、关联后台账号；姓名、工号、租户、在职状态由 Moka 同步维护，后台只读。**不提供新增与删除**——手工加的员工没有 Moka 工号锚点，删掉的下一轮又会被同步回来。权限点：`linapro-employee-core:employee:list` / `:query` / `:edit`。
 
@@ -21,7 +22,7 @@
 | `plugin.linapro-employee-core.emp_jwt_secret` | 员工 JWT 签名密钥；缺失时登录与`EmpAuth`失败关闭 |
 | `plugin.linapro-employee-core.moka.*` | 同步任务使用的 Moka HCM 凭据 |
 | `plugin.linapro-employee-core.sync_interval_minutes` | 同步任务在每小时的第几分钟执行（默认`0`） |
-| sys_config`plugin.linapro-employee-core.dept_tenant_map` | JSON`{"顶层部门名": tenant_id}`；为空时同步中止 |
+| sys_config`plugin.linapro-employee-core.company_tenant_map` | JSON`{"公司名": tenant_id}`；键为 Moka 部门路径的第一段（Moka 没有独立的公司字段）。全量同步与单员工同步共用；为空时同步中止 |
 
 `lark_apps`登记两类应用，以有无`identity_app_id`区分：
 

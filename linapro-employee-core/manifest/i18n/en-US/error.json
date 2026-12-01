@@ -54,6 +54,12 @@
           },
           "invalid": {
             "parameter": "Invalid edit parameter"
+          },
+          "sync": {
+            "not": {
+              "ready": "The employee is not ready for sync yet, please retry later"
+            },
+            "unavailable": "Employee sync is unavailable"
           }
         }
       }

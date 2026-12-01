@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"sync"
 	"testing"
 
 	"lina-plugin-linapro-employee-core/backend/cap/empcap"
@@ -18,6 +19,20 @@ type fakeMokaFetcher struct {
 
 func (f *fakeMokaFetcher) ListAllEmployees(_ context.Context) ([]MokaEmployee, error) {
 	return f.employees, f.err
+}
+
+// ListEmployee 按工号从全量列表里取一条（单员工同步使用）；查不到返回 (nil, nil)。
+func (f *fakeMokaFetcher) ListEmployee(_ context.Context, employeeNo string) (*MokaEmployee, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	for _, e := range f.employees {
+		if e.EmployeeNo == employeeNo {
+			emp := e
+			return &emp, nil
+		}
+	}
+	return nil, nil
 }
 
 // fakeLarkFetcher 是一个飞书企业（一个 lark_app_id）的通讯录来源。
@@ -59,7 +74,10 @@ type userIDKey struct {
 }
 
 // fakeEmpSvc 为 sync 包测试实现 empcap.Service，无需数据库。
+// 内部状态由 mu 保护，使「单员工同步与全量同步并发写同一人」的用例可以真并发执行；
+// 读方法一律返回行副本，避免调用方在锁外读到正在被并发改写的字段。
 type fakeEmpSvc struct {
+	mu          sync.Mutex
 	rows        map[string]*empcap.Employee // 以 noKey(tenant, empNo) 为键
 	identities  map[identityKey]identityRow // lark_identity 行（按 open_id 键）
 	userIDToEmp map[userIDKey]int64         // lark_identity 的 user_id 反查（仅 own）
@@ -99,6 +117,8 @@ func istr(n int) string {
 }
 
 func (s *fakeEmpSvc) UpsertEmployee(_ context.Context, tenantID int, p empcap.Profile) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if p.EmployeeNo == "" {
 		return 0, errors.New("fakeEmpSvc: EmployeeNo required")
 	}
@@ -135,6 +155,8 @@ func (s *fakeEmpSvc) UpsertEmployee(_ context.Context, tenantID int, p empcap.Pr
 }
 
 func (s *fakeEmpSvc) MarkDeparted(_ context.Context, tenantID int, empID int64, leaveDate string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.departed = append(s.departed, empKey{tenantID, empID})
 	s.leaveDates = append(s.leaveDates, leaveDate)
 	for _, e := range s.rows {
@@ -147,56 +169,87 @@ func (s *fakeEmpSvc) MarkDeparted(_ context.Context, tenantID int, empID int64, 
 }
 
 func (s *fakeEmpSvc) GetByID(_ context.Context, empID int64) (*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getByID(empID)
+}
+
+// getByID 是无锁的内部实现，供已持锁的方法复用（避免自锁死锁）。
+func (s *fakeEmpSvc) getByID(empID int64) (*empcap.Employee, error) {
 	for _, e := range s.rows {
 		if e.EmpID == empID {
-			return e, nil
+			return cloneEmp(e), nil
 		}
 	}
 	return nil, empcap.ErrEmployeeNotFound
 }
 
+// cloneEmp 返回员工行的副本，避免调用方在锁外读到并发改写的字段。
+func cloneEmp(e *empcap.Employee) *empcap.Employee {
+	if e == nil {
+		return nil
+	}
+	emp := *e
+	return &emp
+}
+
 func (s *fakeEmpSvc) GetByEmployeeNo(_ context.Context, tenantID int, empNo string) (*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getByEmployeeNo(tenantID, empNo)
+}
+
+// getByEmployeeNo 是无锁的内部实现，供已持锁的方法复用。
+func (s *fakeEmpSvc) getByEmployeeNo(tenantID int, empNo string) (*empcap.Employee, error) {
 	if e, ok := s.rows[noKey(tenantID, empNo)]; ok {
-		return e, nil
+		return cloneEmp(e), nil
 	}
 	return nil, empcap.ErrEmployeeNotFound
 }
 
 func (s *fakeEmpSvc) GetByEmployeeNoAnyTenant(_ context.Context, empNo string) (*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.anyTenantGetCalls++
 	return s.findAnyTenant(empNo)
 }
 
-// findAnyTenant 是跨租户按工号查找的内部实现，供单条与批量 fake 共用（不计数）。
+// findAnyTenant 是跨租户按工号查找的内部实现，供单条与批量 fake 共用（不计数、无锁）。
 func (s *fakeEmpSvc) findAnyTenant(empNo string) (*empcap.Employee, error) {
 	for _, e := range s.rows {
 		if e.EmployeeNo == empNo {
-			return e, nil
+			return cloneEmp(e), nil
 		}
 	}
 	return nil, empcap.ErrEmployeeNotFound
 }
 
 func (s *fakeEmpSvc) GetByName(_ context.Context, tenantID int, name string) (*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, e := range s.rows {
 		if e.TenantID == tenantID && e.Name == name {
-			return e, nil
+			return cloneEmp(e), nil
 		}
 	}
 	return nil, empcap.ErrEmployeeNotFound
 }
 
 func (s *fakeEmpSvc) ListActiveByTenant(_ context.Context, tenantID int) ([]*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []*empcap.Employee
 	for _, e := range s.rows {
 		if e.TenantID == tenantID && e.Status == empcap.StatusActive {
-			out = append(out, e)
+			out = append(out, cloneEmp(e))
 		}
 	}
 	return out, nil
 }
 
 func (s *fakeEmpSvc) ResolveEmpIDByLarkUserID(_ context.Context, appID, userID string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if userID == "" {
 		return 0, empcap.ErrEmployeeNotFound
 	}
@@ -209,6 +262,8 @@ func (s *fakeEmpSvc) ResolveEmpIDByLarkUserID(_ context.Context, appID, userID s
 // ResolveEmpIDByLarkIdentity 仅匹配 id_source='own' 的行（与真实实现一致），
 // assoc 行不参与登录解析。
 func (s *fakeEmpSvc) ResolveEmpIDByLarkIdentity(_ context.Context, appID, openID string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if row, ok := s.identities[identityKey{appID, openID}]; ok && row.idSource == empcap.IDSourceOwn {
 		return row.empID, nil
 	}
@@ -216,6 +271,8 @@ func (s *fakeEmpSvc) ResolveEmpIDByLarkIdentity(_ context.Context, appID, openID
 }
 
 func (s *fakeEmpSvc) UpsertLarkIdentity(_ context.Context, appID, openID, userID, idSource string, empID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if idSource == "" {
 		idSource = empcap.IDSourceOwn
 	}
@@ -226,13 +283,16 @@ func (s *fakeEmpSvc) UpsertLarkIdentity(_ context.Context, appID, openID, userID
 	}
 	return nil
 }
+
 func (s *fakeEmpSvc) MapLarkOpenIDsByEmployeeNo(_ context.Context, larkAppID string) (map[string][]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := map[string][]string{}
 	for k, row := range s.identities {
 		if k.appID != larkAppID {
 			continue
 		}
-		emp, err := s.GetByID(context.Background(), row.empID)
+		emp, err := s.getByID(row.empID)
 		if err != nil || emp.EmployeeNo == "" {
 			continue
 		}
@@ -242,12 +302,19 @@ func (s *fakeEmpSvc) MapLarkOpenIDsByEmployeeNo(_ context.Context, larkAppID str
 }
 
 func (s *fakeEmpSvc) MapOwnLarkOpenIDsByEmployeeNo(_ context.Context, larkAppID string) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownOpenIDsByEmployeeNo(larkAppID), nil
+}
+
+// ownOpenIDsByEmployeeNo 是无锁的内部实现，供已持锁的方法复用。
+func (s *fakeEmpSvc) ownOpenIDsByEmployeeNo(larkAppID string) map[string]string {
 	out := map[string]string{}
 	for k, row := range s.identities {
 		if k.appID != larkAppID || row.idSource != empcap.IDSourceOwn {
 			continue
 		}
-		emp, err := s.GetByID(context.Background(), row.empID)
+		emp, err := s.getByID(row.empID)
 		if err != nil || emp.EmployeeNo == "" {
 			continue
 		}
@@ -255,28 +322,29 @@ func (s *fakeEmpSvc) MapOwnLarkOpenIDsByEmployeeNo(_ context.Context, larkAppID 
 			out[emp.EmployeeNo] = k.openID
 		}
 	}
-	return out, nil
+	return out
 }
 
 // MapOwnLarkUserIDsByEmployeeNo 是 user_id 版本（fake：由 open_id 映射推导同值，sync 不用）。
 func (s *fakeEmpSvc) MapOwnLarkUserIDsByEmployeeNo(_ context.Context, larkAppID string) (empcap.LarkUserIDIndex, error) {
-	ownByNo, err := s.MapOwnLarkOpenIDsByEmployeeNo(context.Background(), larkAppID)
-	if err != nil {
-		return empcap.LarkUserIDIndex{}, err
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ownByNo := s.ownOpenIDsByEmployeeNo(larkAppID)
 	idx := empcap.LarkUserIDIndex{ByEmployeeNo: make(map[string]string, len(ownByNo))}
 	maps.Copy(idx.ByEmployeeNo, ownByNo)
 	return idx, nil
 }
 
-// MapByEmployeeNos 批量按工号查询（fake：委托 GetByEmployeeNo 逐条兜底，sync 不用）。
+// MapByEmployeeNos 批量按工号查询（fake：委托无锁内部实现逐条兜底，sync 不用）。
 func (s *fakeEmpSvc) MapByEmployeeNos(_ context.Context, tenantID int, employeeNos []string) (map[string]*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := map[string]*empcap.Employee{}
 	for _, no := range employeeNos {
 		if no == "" {
 			continue
 		}
-		if emp, err := s.GetByEmployeeNo(context.Background(), tenantID, no); err == nil && emp != nil {
+		if emp, err := s.getByEmployeeNo(tenantID, no); err == nil && emp != nil {
 			out[no] = emp
 		}
 	}
@@ -285,6 +353,8 @@ func (s *fakeEmpSvc) MapByEmployeeNos(_ context.Context, tenantID int, employeeN
 
 // MapByEmployeeNosAnyTenant 跨租户批量按工号查询（离职对账使用；计数并支持故障注入）。
 func (s *fakeEmpSvc) MapByEmployeeNosAnyTenant(_ context.Context, employeeNos []string) (map[string]*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.anyTenantBatchCalls++
 	if s.anyTenantBatchErr != nil {
 		return nil, s.anyTenantBatchErr
@@ -306,11 +376,13 @@ func (s *fakeEmpSvc) MapByNamesAnyTenant(context.Context, []string) (map[string]
 	return map[string][]*empcap.Employee{}, nil
 }
 
-// MapByEmpIDs 批量按 EmpID 查询（fake：委托 GetByID 逐条兜底，sync 不用）。
+// MapByEmpIDs 批量按 EmpID 查询（fake：委托无锁内部实现逐条兜底，sync 不用）。
 func (s *fakeEmpSvc) MapByEmpIDs(_ context.Context, empIDs []int64) (map[int64]*empcap.Employee, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := map[int64]*empcap.Employee{}
 	for _, id := range empIDs {
-		if emp, err := s.GetByID(context.Background(), id); err == nil && emp != nil {
+		if emp, err := s.getByID(id); err == nil && emp != nil {
 			out[id] = emp
 		}
 	}
@@ -329,7 +401,7 @@ func TestRunFullSync_CrossEnterpriseSamePerson(t *testing.T) {
 	}}
 	fFetcher := &fakeLarkFetcher{appID: "cli_f", users: []LarkUser{{Name: "Alice", OpenID: "ou_f", EmployeeNo: "E001"}}}
 	gFetcher := &fakeLarkFetcher{appID: "cli_g", users: []LarkUser{{Name: "Alice", OpenID: "ou_g", EmployeeNo: "E001"}}}
-	syncer := NewSyncer(svc, moka, []LarkAppFetcher{fFetcher, gFetcher})
+	syncer := NewSyncer(svc, moka, []LarkAppFetcher{fFetcher, gFetcher}, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
@@ -344,15 +416,15 @@ func TestRunFullSync_CrossEnterpriseSamePerson(t *testing.T) {
 	}
 }
 
-// TestRunFullSync_DeptNotInMap 验证部门未映射的员工
+// TestRunFullSync_CompanyNotInMap 验证公司未映射的员工
 // 会被跳过并告警。
-func TestRunFullSync_DeptNotInMap(t *testing.T) {
+func TestRunFullSync_CompanyNotInMap(t *testing.T) {
 	ctx := context.Background()
 	svc := newFakeEmpSvc()
 	moka := &fakeMokaFetcher{employees: []MokaEmployee{
 		{EmployeeNo: "E003", Realname: "Carol", Department: "未知公司/某部门", Status: MokaStatusActive},
 	}}
-	syncer := NewSyncer(svc, moka, nil)
+	syncer := NewSyncer(svc, moka, nil, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
@@ -381,7 +453,7 @@ func TestRunFullSync_DualTenantOwnAssoc(t *testing.T) {
 		{Name: "Dave", OpenID: "ou_dave_own", UserID: "uid_dave", EmployeeNo: "E004", Source: empcap.IDSourceOwn},
 		{Name: "Dave", OpenID: "ou_dave_assoc", EmployeeNo: "E004", Source: empcap.IDSourceAssoc},
 	}}
-	syncer := NewSyncer(svc, moka, []LarkAppFetcher{larkF})
+	syncer := NewSyncer(svc, moka, []LarkAppFetcher{larkF}, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
@@ -422,7 +494,7 @@ func TestRunFullSync_DepartedMokaStatus(t *testing.T) {
 	moka := &fakeMokaFetcher{employees: []MokaEmployee{
 		{EmployeeNo: "E005", Realname: "Eve", Department: "广州星嘉/公共部门", Status: MokaStatusDeparted},
 	}}
-	syncer := NewSyncer(svc, moka, nil)
+	syncer := NewSyncer(svc, moka, nil, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
@@ -451,7 +523,7 @@ func TestRunFullSync_ReactivatesReturningEmployee(t *testing.T) {
 	moka := &fakeMokaFetcher{employees: []MokaEmployee{
 		{EmployeeNo: "GZ000020", Realname: "Grace", Department: "广州星嘉/公共部门", Status: MokaStatusActive},
 	}}
-	if _, err = NewSyncer(svc, moka, nil).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err != nil {
+	if _, err = NewSyncer(svc, moka, nil, true).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err != nil {
 		t.Fatalf("RunFullSync: %v", err)
 	}
 	got, err := svc.GetByID(ctx, id)
@@ -472,11 +544,11 @@ func TestRunFullSync_DepartedEmptyDept(t *testing.T) {
 	if _, err := svc.UpsertEmployee(ctx, 7, empcap.Profile{Name: "Frank", EmployeeNo: "GZ000010"}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	// Moka 报离职，部门为空——现有 dept_tenant_map 无法命中。
+	// Moka 报离职，部门为空——现有 company_tenant_map 无法命中。
 	moka := &fakeMokaFetcher{employees: []MokaEmployee{
 		{EmployeeNo: "GZ000010", Realname: "Frank", Department: "", Status: MokaStatusDeparted},
 	}}
-	syncer := NewSyncer(svc, moka, nil)
+	syncer := NewSyncer(svc, moka, nil, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
@@ -508,7 +580,7 @@ func TestRunFullSync_PassesEmploymentDates(t *testing.T) {
 			LeaveDate:        "",
 		},
 	}}
-	if _, err := NewSyncer(svc, moka, nil).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err != nil {
+	if _, err := NewSyncer(svc, moka, nil, true).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err != nil {
 		t.Fatalf("RunFullSync: %v", err)
 	}
 	got, err := svc.GetByEmployeeNo(ctx, 1, "GZ000041")
@@ -544,7 +616,7 @@ func TestRunFullSync_DepartedWritesLeaveDate(t *testing.T) {
 			LeaveDate:  "2024-08-31",
 		},
 	}}
-	if _, err = NewSyncer(svc, moka, nil).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err != nil {
+	if _, err = NewSyncer(svc, moka, nil, true).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err != nil {
 		t.Fatalf("RunFullSync: %v", err)
 	}
 	if len(svc.leaveDates) != 1 || svc.leaveDates[0] != "2024-08-31" {
@@ -591,7 +663,7 @@ func TestRunFullSync_DepartedBatchLookup(t *testing.T) {
 		{EmployeeNo: "GZ000033", Realname: "C", Status: MokaStatusDeparted},
 		{EmployeeNo: "GZ000039", Realname: "Ghost", Status: MokaStatusDeparted},
 	}}
-	sum, err := NewSyncer(svc, moka, nil).RunFullSync(ctx, map[string]int{"广州星嘉": 1})
+	sum, err := NewSyncer(svc, moka, nil, true).RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
 	}
@@ -619,7 +691,7 @@ func TestRunFullSync_DepartedBatchLookupError(t *testing.T) {
 	moka := &fakeMokaFetcher{employees: []MokaEmployee{
 		{EmployeeNo: "GZ000041", Realname: "A", Status: MokaStatusDeparted},
 	}}
-	if _, err := NewSyncer(svc, moka, nil).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err == nil {
+	if _, err := NewSyncer(svc, moka, nil, true).RunFullSync(ctx, map[string]int{"广州星嘉": 1}); err == nil {
 		t.Fatal("want RunFullSync to fail when departed batch lookup fails")
 	}
 	if len(svc.departed) != 0 || svc.anyTenantGetCalls != 0 {
@@ -627,11 +699,11 @@ func TestRunFullSync_DepartedBatchLookupError(t *testing.T) {
 	}
 }
 
-// TestRunFullSync_EmptyDeptMap 验证空的部门映射会以错误中止。
-func TestRunFullSync_EmptyDeptMap(t *testing.T) {
-	syncer := NewSyncer(newFakeEmpSvc(), &fakeMokaFetcher{}, nil)
+// TestRunFullSync_EmptyCompanyMap 验证空的公司映射会以错误中止。
+func TestRunFullSync_EmptyCompanyMap(t *testing.T) {
+	syncer := NewSyncer(newFakeEmpSvc(), &fakeMokaFetcher{}, nil, true)
 	if _, err := syncer.RunFullSync(context.Background(), nil); err == nil {
-		t.Fatal("want error for empty dept map, got nil")
+		t.Fatal("want error for empty company map, got nil")
 	}
 }
 
@@ -647,7 +719,7 @@ func TestRunFullSync_EmployeeNoMatch(t *testing.T) {
 	larkF := &fakeLarkFetcher{appID: "cli_f", users: []LarkUser{
 		{Name: "Sam Zhang", OpenID: "ou_sam", UserID: "uid_sam", EmployeeNo: "GZ001"},
 	}}
-	syncer := NewSyncer(svc, moka, []LarkAppFetcher{larkF})
+	syncer := NewSyncer(svc, moka, []LarkAppFetcher{larkF}, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)
@@ -680,7 +752,7 @@ func TestRunFullSync_EmployeeNoNoCrossTenantConflict(t *testing.T) {
 		{Name: "王五", OpenID: "ou_wang_gz", UserID: "uid_wang_gz", EmployeeNo: "GZ003"},
 		{Name: "王五", OpenID: "ou_wang_sz", UserID: "uid_wang_sz", EmployeeNo: "SZ003"},
 	}}
-	syncer := NewSyncer(svc, moka, []LarkAppFetcher{larkF})
+	syncer := NewSyncer(svc, moka, []LarkAppFetcher{larkF}, true)
 	sum, err := syncer.RunFullSync(ctx, map[string]int{"广州星嘉": 1, "深圳分公司": 2})
 	if err != nil {
 		t.Fatalf("RunFullSync: %v", err)

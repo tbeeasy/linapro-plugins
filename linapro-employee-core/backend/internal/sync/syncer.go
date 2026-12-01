@@ -25,8 +25,8 @@ type MokaEmployee struct {
 	EmployeeNo string
 	Realname   string
 	// Department 是 Moka 下发的完整部门路径，形如
-	// "广州星嘉/公共部门/公共部门/总经办/CEO"。租户映射只取其顶层
-	// 段（第一个 "/" 之前），见 topLevelDept。
+	// "广州星嘉/公共部门/公共部门/总经办/CEO"。Moka 没有独立的公司字段，
+	// 公司名只存在于该路径的第一段（第一个 "/" 之前），见 companyOf。
 	Department       string
 	OnBoardingDate   string // 入职日期，格式 YYYY-MM-DD
 	EndProbationDate string // 转正日期，格式 YYYY-MM-DD
@@ -34,10 +34,11 @@ type MokaEmployee struct {
 	Status           int    // 取值见 MokaStatusActive / MokaStatusDeparted
 }
 
-// topLevelDept 从 Moka 的完整部门路径中截取顶层部门名，即第一个 "/"
-// 之前的段，并去除首尾空白。dept_tenant_map 以顶层部门名（而非部门 ID）
-// 作为键匹配内部租户。示例："广州星嘉/公共部门/总经办/CEO" → "广州星嘉"。
-func topLevelDept(path string) string {
+// companyOf 从 Moka 的完整部门路径中截取公司名，即取部门路径第一段
+// （第一个 "/" 之前的段）并去除首尾空白——Moka 没有独立公司字段，公司名
+// 只存在于部门路径的第一段。company_tenant_map 以公司名（而非部门 ID）作为键
+// 匹配内部租户。示例："广州星嘉/公共部门/总经办/CEO" → "广州星嘉"。
+func companyOf(path string) string {
 	if i := strings.IndexByte(path, '/'); i >= 0 {
 		path = path[:i]
 	}
@@ -55,9 +56,13 @@ type LarkUser struct {
 	Source string
 }
 
-// MokaFetcher 抽象 Moka 的全量员工列表调用。
+// MokaFetcher 抽象 Moka 的员工查询调用。
 type MokaFetcher interface {
+	// ListAllEmployees 拉取全量员工，供每小时全量同步使用。
 	ListAllEmployees(ctx context.Context) ([]MokaEmployee, error)
+	// ListEmployee 按工号精确查询一名员工，供单员工同步使用；
+	// Moka 侧查不到该工号时返回 (nil, nil)。
+	ListEmployee(ctx context.Context, employeeNo string) (*MokaEmployee, error)
 }
 
 // LarkAppFetcher 枚举一个飞书企业本租户的通讯录。每个已配置的
@@ -79,14 +84,33 @@ type Syncer struct {
 	employees    empcap.Service
 	mokaFetcher  MokaFetcher
 	larkFetchers []LarkAppFetcher
-	deptMap      map[string]int
+	// companyMap 是「公司名 → tenant_id」映射，由 RunFullSync 在每轮开始时写入。
+	companyMap map[string]int
+	// syncEnabled 是同步总开关在本次装配时的状态。全量同步据此跳过执行；
+	// 单员工同步据此直接返回不可重试错误——开关关闭时两种写入都不应发生。
+	syncEnabled bool
 }
 
-// NewSyncer 构造 Syncer。larkFetchers 为每个已配置的 lark_app_id 保存
+// NewSyncer 构造 Syncer。larkFetchers 为每个配置的身份应用保存
 // 一个 fetcher；空切片表示不执行飞书回填（仅 Moka 同步）。
-func NewSyncer(employees empcap.Service, mokaFetcher MokaFetcher, larkFetchers []LarkAppFetcher) *Syncer {
-	return &Syncer{employees: employees, mokaFetcher: mokaFetcher, larkFetchers: larkFetchers}
+// syncEnabled 为 false 时不执行任何同步（见 SyncOne 的不可重试语义）。
+func NewSyncer(
+	employees empcap.Service,
+	mokaFetcher MokaFetcher,
+	larkFetchers []LarkAppFetcher,
+	syncEnabled bool,
+) *Syncer {
+	return &Syncer{
+		employees:    employees,
+		mokaFetcher:  mokaFetcher,
+		larkFetchers: larkFetchers,
+		syncEnabled:  syncEnabled,
+	}
 }
+
+// SyncEnabled 报告本次装配时同步总开关的状态。装配方据此区分
+// 「开关关闭，本轮跳过」与「同步真的执行了」。
+func (s *Syncer) SyncEnabled() bool { return s.syncEnabled }
 
 // Summary 保存每次运行的计数器。
 type Summary struct {
@@ -98,11 +122,11 @@ type Summary struct {
 }
 
 // RunFullSync 执行完整同步。
-func (s *Syncer) RunFullSync(ctx context.Context, deptTenantMap map[string]int) (*Summary, error) {
-	if len(deptTenantMap) == 0 {
-		return nil, gerror.New("员工目录同步: 部门-租户映射为空")
+func (s *Syncer) RunFullSync(ctx context.Context, companyTenantMap map[string]int) (*Summary, error) {
+	if len(companyTenantMap) == 0 {
+		return nil, gerror.New("员工目录同步: 公司-租户映射为空")
 	}
-	s.deptMap = deptTenantMap
+	s.companyMap = companyTenantMap
 	sum := &Summary{}
 
 	mokaList, err := s.mokaFetcher.ListAllEmployees(ctx)
@@ -131,14 +155,14 @@ func (s *Syncer) RunFullSync(ctx context.Context, deptTenantMap map[string]int) 
 			sum.Warnings++
 			continue
 		}
-		dept := topLevelDept(me.Department)
-		tenantID, ok := s.deptMap[dept]
+		company := companyOf(me.Department)
+		tenantID, ok := s.companyMap[company]
 		if !ok {
 			// 离职员工部门常为空、无法映射租户，这类在主循环跳过是正常的：
 			// 其离职态由 reconcileDeparted 阶段 1 按工号回查兜底，无需在此告警。
-			// 仅对在职员工的未映射部门告警——那才是需要人工关注的配置缺口。
+			// 仅对在职员工的未映射公司告警——那才是需要人工关注的配置缺口。
 			if me.Status == MokaStatusActive {
-				logger.Warningf(ctx, "员工目录同步: 工号=%q 部门=%q (来自 %q) 未在映射中 — 已跳过", me.EmployeeNo, dept, me.Department)
+				logger.Warningf(ctx, "员工目录同步: 工号=%q 公司=%q (来自部门 %q) 未在映射中 — 已跳过", me.EmployeeNo, company, me.Department)
 				sum.Warnings++
 			}
 			continue

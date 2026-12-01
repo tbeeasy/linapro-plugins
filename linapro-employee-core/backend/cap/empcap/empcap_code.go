@@ -72,6 +72,22 @@ var (
 		"invalid employee edit parameter",
 		gcode.CodeInvalidParameter,
 	)
+	// CodeEmployeeSyncNotReady：单员工同步时员工在 Moka 侧尚未就绪
+	// （查不到、非在职、事件缺工号或公司名），或外部数据源暂时不可用。
+	// 可重试：退避后重投事件，Moka 的「待入职」状态补齐后即可成功。
+	CodeEmployeeSyncNotReady = bizerr.MustDefine(
+		"PLUGIN_EMPLOYEE_CORE_SYNC_NOT_READY",
+		"employee is not ready for sync yet, retry later",
+		gcode.CodeServerBusy,
+	)
+	// CodeEmployeeSyncUnavailable：单员工同步所需能力当前不可用
+	// （同步总开关关闭、应用不是身份应用、事件缺 user_id、公司未映射到租户）。
+	// 不可重试：重投事件不会改变结果，须先修配置或权限。
+	CodeEmployeeSyncUnavailable = bizerr.MustDefine(
+		"PLUGIN_EMPLOYEE_CORE_SYNC_UNAVAILABLE",
+		"employee sync is unavailable",
+		gcode.CodeNotImplemented,
+	)
 )
 
 // 导出的哨兵错误，通过 bizerr 创建，调用方可以继续用 errors.Is 匹配，
@@ -95,4 +111,8 @@ var (
 	ErrSysUserTaken = bizerr.NewCode(CodeSysUserTaken)
 	// ErrInvalidParameter 包装 CodeInvalidParameter。
 	ErrInvalidParameter = bizerr.NewCode(CodeInvalidParameter)
+	// ErrSyncNotReady 包装 CodeEmployeeSyncNotReady，表示单员工同步稍后重试即可成功。
+	ErrSyncNotReady = bizerr.NewCode(CodeEmployeeSyncNotReady)
+	// ErrSyncUnavailable 包装 CodeEmployeeSyncUnavailable，表示重试无意义、须先修配置。
+	ErrSyncUnavailable = bizerr.NewCode(CodeEmployeeSyncUnavailable)
 )
