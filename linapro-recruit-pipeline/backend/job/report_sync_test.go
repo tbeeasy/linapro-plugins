@@ -1,11 +1,11 @@
-// report_sync_test.go 验证需求3「报表评分回写」两路合并后的关键行为：
-//   - fetchReportApplications 三次拉取的查询参数（阶段 × 归档 × 回溯窗口、不带结束时间）与去重；
+// report_sync_test.go 验证需求3「人才台账报表回写」两路合并后的关键行为：
+//   - fetchReportApplications 两次拉取的查询参数（阶段 × 归档 × 回溯窗口、不带结束时间）、回溯窗口取自配置与去重；
 //   - buildReportBasicRows 基础字段装配（学历中文原值、联系方式拼接、岗位级别多值、从业年限 0）；
 //   - collectFirstAcceptTimes 取最早 accept 的 handleTime、按北京时间解析、非 accept/解析失败跳过、分批与降级；
 //   - planReportSync 名单边界（接口有报表无、报表独有只记日志）、通过日期只补空、招聘HR 人员列、
 //     评分持续更新、多报表后者覆盖、数字等价冻结、无报表 ID 仍写基础字段；
 //   - mapReportColumns 按 report_field_mapping 桥接 Moka 源列标题与飞书目标列；
-//   - RunReportSync 在报表评分表未配置时跳过、在名单拉取失败时返回 error。
+//   - RunReportSync 在人才台账报表未配置时跳过、在名单拉取失败时返回 error。
 //
 // 测试自包含且顺序无关：每个测试自行构造 Moka HTTP 替身、配置与现有行，不依赖共享状态或真实网络。
 // 飞书共享库客户端不支持替换服务地址，故飞书侧以内存现有行（existingRow）替身驱动规划器，
@@ -104,18 +104,20 @@ func reportAPIFieldMappingFixture() map[string]string {
 	}
 }
 
-// reportSyncConfig 构造规划器测试用配置。
+// reportSyncConfig 构造规划器测试用配置，回溯窗口取默认 7 天 / 2 天。
 func reportSyncConfig(reportIDs ...int64) *config.Config {
 	return &config.Config{
-		DeptScreeningStageID:  testDeptStageID,
-		InterviewStageID:      testInterviewStageID,
-		RecruitReportIDs:      reportIDs,
-		ReportFieldMapping:    reportFieldMappingFixture(),
-		ReportAPIFieldMapping: reportAPIFieldMappingFixture(),
+		DeptScreeningStageID:     testDeptStageID,
+		InterviewStageID:         testInterviewStageID,
+		RecruitReportIDs:         reportIDs,
+		ReportFieldMapping:       reportFieldMappingFixture(),
+		ReportAPIFieldMapping:    reportAPIFieldMappingFixture(),
+		ReportUnarchivedLookback: 7 * 24 * time.Hour,
+		ReportArchivedLookback:   2 * 24 * time.Hour,
 	}
 }
 
-// reportColumnsFixture 返回测试用的报表评分表列映射：Moka 报表源列标题与飞书目标列名故意不同。
+// reportColumnsFixture 返回测试用的人才台账报表列映射：Moka 报表源列标题与飞书目标列名故意不同。
 func reportColumnsFixture() reportColumns {
 	return resolveReportColumns(reportFieldMappingFixture())
 }
@@ -273,6 +275,42 @@ func TestFetchReportApplications_TwoQueriesAndDedup(t *testing.T) {
 	}
 	if fmt.Sprint(gotIDs) != fmt.Sprint([]int64{201, 202, 203}) {
 		t.Fatalf("名单应按 applicationId 去重并跳过 0: got=%v want=[201 202 203]", gotIDs)
+	}
+}
+
+// TestFetchReportApplications_CustomLookback 验证回溯窗口取自配置而非固定常量：
+// 运营临时把两个窗口调到 31 天补历史数据时，两次调用的起始时间都按 31 天计算。
+func TestFetchReportApplications_CustomLookback(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		starts []string
+	)
+	mokaClient := newMokaDouble(t, map[string]http.HandlerFunc{
+		ehrApplicationsPath: func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Start string `json:"applicationAppliedAtStartTime"`
+			}
+			if err := json.Unmarshal(readBody(t, r), &req); err != nil {
+				t.Errorf("解析 ehrApplications 请求体失败: %v", err)
+			}
+			mu.Lock()
+			starts = append(starts, req.Start)
+			mu.Unlock()
+			writeBody(t, w, `{"code":200,"data":[]}`)
+		},
+	})
+	cfg := reportSyncConfig()
+	cfg.ReportUnarchivedLookback = 31 * 24 * time.Hour
+	cfg.ReportArchivedLookback = 31 * 24 * time.Hour
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	if _, err := fetchReportApplications(context.Background(), cfg, mokaClient, now); err != nil {
+		t.Fatalf("fetchReportApplications 不应报错: %v", err)
+	}
+
+	want := strconv.FormatInt(now.Add(-31*24*time.Hour).UnixMilli(), 10)
+	if len(starts) != 2 || starts[0] != want || starts[1] != want {
+		t.Fatalf("两次调用起始时间都应为 31 天前: got=%v want=%s", starts, want)
 	}
 }
 
@@ -820,7 +858,7 @@ func TestPlanReportSync_NoReportIDsStillWritesBase(t *testing.T) {
 	}
 }
 
-// TestRunReportSync_SkipsWhenReportTableUnconfigured 验证报表评分表 table id 未配置时
+// TestRunReportSync_SkipsWhenReportTableUnconfigured 验证人才台账报表 table id 未配置时
 // 直接跳过本轮（不回退候选人决策表），不发起任何 Moka 或 Bitable 网络调用。
 func TestRunReportSync_SkipsWhenReportTableUnconfigured(t *testing.T) {
 	var hit bool

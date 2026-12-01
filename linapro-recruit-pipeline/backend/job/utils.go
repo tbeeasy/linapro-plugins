@@ -96,7 +96,7 @@ func yesterdayStartInBeijing(now time.Time) time.Time {
 }
 
 // joinContact 按「电话 / 邮箱」拼接候选人联系方式，任一侧为空时只取另一侧，两侧都空返回空串。
-// 候选人决策表与报表评分表共用同一格式。
+// 候选人决策表与人才台账报表共用同一格式。
 func joinContact(phone, email string) string {
 	switch {
 	case phone == "":

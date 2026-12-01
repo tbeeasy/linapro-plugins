@@ -117,12 +117,12 @@ func TestLoadSysConfig_SeparateTableIDs(t *testing.T) {
 		t.Fatalf("面试状态表 table id: got=%q want=tblInterview", cfg.InterviewBitableTableID)
 	}
 	if cfg.ReportBitableTableID != "tblReport" {
-		t.Fatalf("报表评分表 table id: got=%q want=tblReport", cfg.ReportBitableTableID)
+		t.Fatalf("人才台账报表 table id: got=%q want=tblReport", cfg.ReportBitableTableID)
 	}
 }
 
 // TestLoadSysConfig_TableIDFallback 验证面试表未配置时回退候选人决策表（保持单表部署兼容），
-// 而报表评分表未配置时不回退、保持空串，由 RunReportSync 跳过本轮以避免误写候选人决策表。
+// 而人才台账报表未配置时不回退、保持空串，由 RunReportSync 跳过本轮以避免误写候选人决策表。
 func TestLoadSysConfig_TableIDFallback(t *testing.T) {
 	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{
 		keyCandidateBitableTableID: "tblCandidate",
@@ -134,7 +134,7 @@ func TestLoadSysConfig_TableIDFallback(t *testing.T) {
 		t.Fatalf("面试状态表未配置应回退候选人表: got=%q want=tblCandidate", cfg.InterviewBitableTableID)
 	}
 	if cfg.ReportBitableTableID != "" {
-		t.Fatalf("报表评分表未配置应保持空串(不回退): got=%q want=\"\"", cfg.ReportBitableTableID)
+		t.Fatalf("人才台账报表未配置应保持空串(不回退): got=%q want=\"\"", cfg.ReportBitableTableID)
 	}
 }
 
@@ -152,7 +152,7 @@ func TestLoadSysConfig_PartialTableIDOverride(t *testing.T) {
 		t.Fatalf("面试状态表未配置应回退候选人表: got=%q want=tblCandidate", cfg.InterviewBitableTableID)
 	}
 	if cfg.ReportBitableTableID != "tblReport" {
-		t.Fatalf("报表评分表已配置应生效: got=%q want=tblReport", cfg.ReportBitableTableID)
+		t.Fatalf("人才台账报表已配置应生效: got=%q want=tblReport", cfg.ReportBitableTableID)
 	}
 }
 
@@ -347,6 +347,46 @@ func TestLoad_ReportAPIFieldMappingDefault(t *testing.T) {
 	cfg.ReportAPIFieldMapping[ReportFieldKeyPassDate] = "改名"
 	if defaultReportAPIFieldMapping[ReportFieldKeyPassDate] != "通过日期" {
 		t.Fatalf("Load 应返回默认映射副本, 修改配置不应污染包级变量")
+	}
+}
+
+// TestLoad_ReportLookback 验证人才台账报表回溯窗口：未配置时取默认 7 天 / 2 天；
+// 配置正整数天数时按天覆盖；非法值（0、负数、非数字）保留默认值。
+func TestLoad_ReportLookback(t *testing.T) {
+	const day = 24 * time.Hour
+	cases := []struct {
+		name           string
+		values         map[hostconfigcap.SysConfigKey]string
+		wantUnarchived time.Duration
+		wantArchived   time.Duration
+	}{
+		{"未配置取默认", map[hostconfigcap.SysConfigKey]string{}, 7 * day, 2 * day},
+		{"按天覆盖", map[hostconfigcap.SysConfigKey]string{
+			keyReportUnarchivedLookbackDays: "31",
+			keyReportArchivedLookbackDays:   "31",
+		}, 31 * day, 31 * day},
+		{"非法值保留默认", map[hostconfigcap.SysConfigKey]string{
+			keyReportUnarchivedLookbackDays: "0",
+			keyReportArchivedLookbackDays:   "abc",
+		}, 7 * day, 2 * day},
+		{"负数保留默认", map[hostconfigcap.SysConfigKey]string{
+			keyReportUnarchivedLookbackDays: "-3",
+		}, 7 * day, 2 * day},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			services := &fakeServices{hc: &fakeHostConfig{sc: &fakeSysConfig{values: c.values}}}
+			cfg, err := Load(context.Background(), &credServices{fakeServices: services})
+			if err != nil {
+				t.Fatalf("Load 不应报错: %v", err)
+			}
+			if cfg.ReportUnarchivedLookback != c.wantUnarchived {
+				t.Fatalf("未归档回溯窗口: got=%v want=%v", cfg.ReportUnarchivedLookback, c.wantUnarchived)
+			}
+			if cfg.ReportArchivedLookback != c.wantArchived {
+				t.Fatalf("已归档回溯窗口: got=%v want=%v", cfg.ReportArchivedLookback, c.wantArchived)
+			}
+		})
 	}
 }
 

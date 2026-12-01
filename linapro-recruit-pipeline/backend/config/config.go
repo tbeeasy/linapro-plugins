@@ -62,7 +62,7 @@ const (
 	JobCandidatePoll Job = "candidate_poll" // 候选人轮询（需求1.1~1.4）
 	JobAIVerdict     Job = "ai_verdict"     // AI 判定扫描（需求1.5），消费候选人轮询写入的 Redis 队列
 	JobInterviewSync Job = "interview_sync" // 面试状态同步（需求2）
-	JobReportSync    Job = "report_sync"    // 报表评分回写（需求3）
+	JobReportSync    Job = "report_sync"    // 人才台账报表回写（需求3）
 )
 
 // ============================================================================
@@ -78,15 +78,19 @@ const (
 	// 三张 table id 键统一按用途命名：candidate_/interview_/report_。
 	keyCandidateBitableTableID = "plugin.linapro-recruit-pipeline.candidate_bitable_table_id" // 候选人决策表 table id（需求1.1 写入 / 需求1.5 回读共用）
 	// interview_bitable_table_id 是面试状态回写表（需求2）的 table id；
-	// report_bitable_table_id 是报表评分回写表（需求3）的 table id。
+	// report_bitable_table_id 是人才台账报表回写表（需求3）的 table id。
 	// 三张表位于同一飞书多维表格文档（共用 recruit_bitable_app_token），仅 table id 不同。
 	// 面试表未配置时回退到候选人决策表 table id（candidate_bitable_table_id），保持单表部署兼容；
 	// 报表表不回退，未配置则 RunReportSync 直接跳过本轮，避免把报表评分误写进候选人决策表。
 	keyInterviewBitableTableID = "plugin.linapro-recruit-pipeline.interview_bitable_table_id" // 面试状态表 table id（需求2，回退候选人表）
-	keyReportBitableTableID    = "plugin.linapro-recruit-pipeline.report_bitable_table_id"    // 报表评分表 table id（需求3，不回退，未配置则跳过报表同步）
+	keyReportBitableTableID    = "plugin.linapro-recruit-pipeline.report_bitable_table_id"    // 人才台账报表 table id（需求3，不回退，未配置则跳过报表同步）
 
 	// —— 报表同步（需求3）——
 	keyRecruitReportIDs = "plugin.linapro-recruit-pipeline.recruit_report_ids" // 招聘报表 ID 列表（JSON int64 数组），空则跳过评分列，基础字段照常回写
+	// report_*_lookback_days 是人才台账报表名单的申请时间回溯天数（正整数），按归档状态分两个键。
+	// 日常保持默认；需要补历史数据时临时调大（如补到某月 1 日），补完改回，下一轮即生效、无需重启。
+	keyReportUnarchivedLookbackDays = "plugin.linapro-recruit-pipeline.report_unarchived_lookback_days" // 面试阶段未归档申请回溯天数，默认 defaultReportUnarchivedLookback
+	keyReportArchivedLookbackDays   = "plugin.linapro-recruit-pipeline.report_archived_lookback_days"   // 面试阶段已归档申请回溯天数，默认 defaultReportArchivedLookback
 
 	// 简历归属人工号直接取 EhrApplications 的 basicInfo.owner.employeeId（需求1.4 修订：
 	// 原先走 owner 报表 + HR 邮箱映射的三段链，现已废弃，不再有 owner_report_id /
@@ -103,13 +107,13 @@ const (
 
 	// —— 字段映射与 AI 判定 ——
 	keyFieldMapping = "plugin.linapro-recruit-pipeline.field_mapping" // 逻辑字段→飞书列名映射（JSON 对象，需求1/2），空用 defaultFieldMapping
-	// report_field_mapping 是需求3 报表评分回写专用的列映射，独立于 field_mapping。
+	// report_field_mapping 是需求3 人才台账报表回写专用的列映射，独立于 field_mapping。
 	// key 为 Moka 报表列标题（源），value 为飞书目标列名，空用 defaultReportFieldMapping。
 	// 本映射只负责评分列；姓名等基础字段由 report_api_field_mapping 负责。
 	keyReportFieldMapping = "plugin.linapro-recruit-pipeline.report_field_mapping" // 报表列映射（JSON 对象，需求3）
-	// report_api_field_mapping 是需求3 报表评分表的基础字段列映射，数据源为 EhrApplications 而非报表。
+	// report_api_field_mapping 是需求3 人才台账报表的基础字段列映射，数据源为 EhrApplications 而非报表。
 	// key 为 ReportFieldKey* 逻辑字段键，value 为飞书目标列名，覆盖式合并到 defaultReportAPIFieldMapping。
-	keyReportAPIFieldMapping = "plugin.linapro-recruit-pipeline.report_api_field_mapping" // 报表评分表基础字段列映射（JSON 对象，需求3）
+	keyReportAPIFieldMapping = "plugin.linapro-recruit-pipeline.report_api_field_mapping" // 人才台账报表基础字段列映射（JSON 对象，需求3）
 	// ai_verdict_field 对应 Bitable 中存放 AI 判定结论的列名；
 	// ai_verdict_excluded 是 JSON 字符串数组，列出命中后直接出队、不推进的判定值。
 	keyAIVerdictField    = "plugin.linapro-recruit-pipeline.ai_verdict_field"    // AI 判定结论列名，默认 defaultAIVerdictField
@@ -148,14 +152,14 @@ const (
 	defaultAIVerdictField = "AI评估结论" // AI 判定结论默认列名
 )
 
-// 需求3 报表评分表基础字段名单的申请时间回溯窗口。本期不做 sys_config 化，
-// 后续需要运营调节时再提升为配置键。导出供 job 包计算 applicationAppliedAtStartTime。
+// 需求3 人才台账报表基础字段名单的申请时间回溯窗口默认值，可经 sys_config
+// report_unarchived_lookback_days / report_archived_lookback_days 按天覆盖。
 const (
-	// ReportUnarchivedLookback 是未归档申请（仅面试阶段）的申请时间回溯窗口。
-	ReportUnarchivedLookback = 7 * 24 * time.Hour
-	// ReportArchivedLookback 是已归档申请（仅面试阶段）的申请时间回溯窗口，只用于补写刚归档、
+	// defaultReportUnarchivedLookback 是未归档申请（仅面试阶段）的默认申请时间回溯窗口。
+	defaultReportUnarchivedLookback = 7 * 24 * time.Hour
+	// defaultReportArchivedLookback 是已归档申请（仅面试阶段）的默认申请时间回溯窗口，只用于补写刚归档、
 	// 尚未写入本表的尾部申请；超出窗口且从未写入的归档申请不会被补写（见 design D3）。
-	ReportArchivedLookback = 2 * 24 * time.Hour
+	defaultReportArchivedLookback = 2 * 24 * time.Hour
 )
 
 // defaultAIVerdictExcluded 列出命中后直接出队、不推进面试的 AI 判定值。
@@ -202,12 +206,12 @@ const (
 	FieldKeyUnattendReason   = "unattend_reason"    // 未应约原因（取自 basicInfo.archiveReasons）
 )
 
-// 需求3 报表评分表列映射固定的 Moka 报表源列标题键。
+// 需求3 人才台账报表列映射固定的 Moka 报表源列标题键。
 // report_field_mapping 的 key 是 Moka 报表 headers 的 title（源列名），value 是飞书目标列名。
-// 「申请」列的 value（默认 applicationId）作为报表评分表唯一键列，由报表同步任务单独处理。
+// 「申请」列的 value（默认 applicationId）作为人才台账报表唯一键列，由报表同步任务单独处理。
 const ReportSourceApplicationTitle = "申请" // Moka 报表 applicationId 列的固定标题（唯一键源列）
 
-// report_api_field_mapping 的逻辑字段键常量（需求3 报表评分表基础字段）。
+// report_api_field_mapping 的逻辑字段键常量（需求3 人才台账报表基础字段）。
 // 与 field_mapping 的 FieldKey* 相互独立：两张表目标列不同，运营可分别改名。
 // 运营改的是各键映射到的飞书列名（值），键本身是代码契约。
 const (
@@ -248,13 +252,13 @@ var defaultFieldMapping = map[string]string{
 	FieldKeyUnattendReason:   "未应约原因",         // 需求2：未应约原因（取自 basicInfo.archiveReasons）
 }
 
-// defaultReportFieldMapping 是需求3 报表评分回写的默认列映射，独立于 defaultFieldMapping（需求1/2 共用）。
-// key 为 Moka 报表 headers 的 title（源列名），value 为飞书报表评分表的目标列名；
+// defaultReportFieldMapping 是需求3 人才台账报表回写的默认列映射，独立于 defaultFieldMapping（需求1/2 共用）。
+// key 为 Moka 报表 headers 的 title（源列名），value 为飞书人才台账报表的目标列名；
 // 报表同步任务按 key 定位 Moka 列 dataIndex、按 value 回写飞书列，修正「两侧列名相同」的错误假设。
 // 「申请」映射到的飞书列（applicationId）作为唯一键列由报表同步任务单独处理。
 // 运营人员可通过 report_field_mapping sys_config 键覆盖（免部署改列名）。
 // 「匹配度等级-初/中/高」是三个不同报表数据源的匹配度列，因各表字段名无法统一而分别命名，
-// 但在飞书报表评分表中都回写到同一列「匹配度等级」（多源列→单目标列合并）。同一候选人在多个
+// 但在飞书人才台账报表中都回写到同一列「匹配度等级」（多源列→单目标列合并）。同一候选人在多个
 // 报表命中时，按 applicationId 归并、后出现的报表覆盖先出现的值（见 collectReportScores）。
 // 本映射只负责评分列：姓名由 defaultReportAPIFieldMapping 从 EhrApplications 写入，
 // 此处不再配置「候选人 → 姓名」，避免两路写同一列互相覆盖。
@@ -266,9 +270,9 @@ var defaultReportFieldMapping = map[string]string{
 	"匹配度等级-高":                    "匹配度等级",         // Moka 数据源3「匹配度等级-高」列 → 飞书「匹配度等级」列
 }
 
-// defaultReportAPIFieldMapping 是需求3 报表评分表基础字段的默认列映射（逻辑字段键 → 飞书列名），
+// defaultReportAPIFieldMapping 是需求3 人才台账报表基础字段的默认列映射（逻辑字段键 → 飞书列名），
 // 数据源为 EhrApplications 与 get_handle_Result。默认列名按 design D9 假设，
-// 实际列名以线上报表评分表为准，不一致时经 sys_config report_api_field_mapping 覆盖。
+// 实际列名以线上人才台账报表为准，不一致时经 sys_config report_api_field_mapping 覆盖。
 var defaultReportAPIFieldMapping = map[string]string{
 	ReportFieldKeyName:           "姓名",
 	ReportFieldKeyJobTitle:       "岗位名称",
@@ -290,9 +294,9 @@ type Config struct {
 	// CandidateBitableTableID 是候选人决策表 table id：候选人轮询写入、AI 判定回表读取共用（recordID 必须同表）。
 	CandidateBitableTableID string // 候选人决策表 table id（RunCandidatePoll + RunAIVerdict，sys_config 可调）
 	// InterviewBitableTableID 是面试取消状态回写表（需求2）的 table id；未配置回退候选人决策表。
-	// ReportBitableTableID 是报表评分回写表（需求3）的 table id；不回退，未配置为空串则跳过报表同步。
+	// ReportBitableTableID 是人才台账报表回写表（需求3）的 table id；不回退，未配置为空串则跳过报表同步。
 	InterviewBitableTableID string // 面试状态回写表 table id（需求2，sys_config 可调，未配置回退候选人表）
-	ReportBitableTableID    string // 报表评分回写表 table id（需求3，sys_config 可调，未配置则跳过报表同步，不回退）
+	ReportBitableTableID    string // 人才台账报表回写表 table id（需求3，sys_config 可调，未配置则跳过报表同步，不回退）
 
 	// Moka 招聘 BasicAuth 凭证（用于调用 moka-recruit 客户端）。
 	MokaAPIKey  string // 调用 Moka 招聘 API 的 BasicAuth apiKey（组织级共享）
@@ -307,6 +311,10 @@ type Config struct {
 
 	// 报表评分列来源：为空时跳过评分列，基础字段照常回写。
 	RecruitReportIDs []int64 // Moka 招聘报表 ID 列表，报表评分列的数据源；为空则跳过评分列，基础字段照常回写
+
+	// 人才台账报表名单的申请时间回溯窗口（需求3），按归档状态区分；sys_config 按天配置。
+	ReportUnarchivedLookback time.Duration // 面试阶段未归档申请回溯窗口，默认 7 天
+	ReportArchivedLookback   time.Duration // 面试阶段已归档申请回溯窗口，默认 2 天
 
 	// AI 判定任务：从 analyzing_at 起等待多少分钟后再读取 ai_verdict。
 	AIWaitMinutes int // AI 分析等待时长（分钟）：从 analyzing_at 起等待多久后再读取 ai_verdict
@@ -326,11 +334,11 @@ type Config struct {
 	// 未配置时回退到 defaultFieldMapping。
 	FieldMapping map[string]string // 逻辑字段→飞书列名映射（sys_config，JSON，需求1/2）
 
-	// ReportFieldMapping 是需求3 报表评分回写专用的列映射，独立于 FieldMapping。
+	// ReportFieldMapping 是需求3 人才台账报表回写专用的列映射，独立于 FieldMapping。
 	// key 为 Moka 报表列标题（源），value 为飞书目标列名；未配置时回退 defaultReportFieldMapping。
 	ReportFieldMapping map[string]string // Moka 报表列标题→飞书目标列名映射（sys_config，JSON，需求3）
 
-	// ReportAPIFieldMapping 是需求3 报表评分表基础字段的列映射，独立于 ReportFieldMapping。
+	// ReportAPIFieldMapping 是需求3 人才台账报表基础字段的列映射，独立于 ReportFieldMapping。
 	// key 为 ReportFieldKey* 逻辑字段键，value 为飞书目标列名；未配置时回退 defaultReportAPIFieldMapping。
 	ReportAPIFieldMapping map[string]string // 逻辑字段→飞书列名映射（sys_config，JSON，需求3 基础字段）
 
@@ -446,6 +454,8 @@ func Load(ctx context.Context, services capability.Services) (*Config, error) {
 		CandidatePollIntervalMinutes: candidatePollInterval,
 		InterviewSyncIntervalMinutes: interviewSyncInterval,
 		ReportSyncIntervalMinutes:    reportSyncInterval,
+		ReportUnarchivedLookback:     defaultReportUnarchivedLookback,
+		ReportArchivedLookback:       defaultReportArchivedLookback,
 		FieldMapping:                 maps.Clone(defaultFieldMapping),
 		ReportFieldMapping:           maps.Clone(defaultReportFieldMapping),
 		ReportAPIFieldMapping:        maps.Clone(defaultReportAPIFieldMapping),
@@ -477,7 +487,7 @@ func loadSysConfig(ctx context.Context, hc hostconfigcap.Service, cfg *Config) {
 	} else {
 		cfg.InterviewBitableTableID = cfg.CandidateBitableTableID
 	}
-	// 报表评分表 table id 不回退：未配置时保持空串，RunReportSync 直接跳过本轮，避免误写候选人决策表。
+	// 人才台账报表 table id 不回退：未配置时保持空串，RunReportSync 直接跳过本轮，避免误写候选人决策表。
 	if v, ok := sysConfigString(ctx, sc, keyReportBitableTableID); ok {
 		cfg.ReportBitableTableID = v
 	}
@@ -496,6 +506,12 @@ func loadSysConfig(ctx context.Context, hc hostconfigcap.Service, cfg *Config) {
 			cfg.RecruitReportIDs = ids
 		}
 	}
+	if v, ok := sysConfigPositiveInt64(ctx, sc, keyReportUnarchivedLookbackDays); ok {
+		cfg.ReportUnarchivedLookback = time.Duration(v) * 24 * time.Hour
+	}
+	if v, ok := sysConfigPositiveInt64(ctx, sc, keyReportArchivedLookbackDays); ok {
+		cfg.ReportArchivedLookback = time.Duration(v) * 24 * time.Hour
+	}
 	if v, ok := sysConfigPositiveInt64(ctx, sc, keyAIWaitMinutes); ok {
 		cfg.AIWaitMinutes = int(v)
 	}
@@ -507,7 +523,7 @@ func loadSysConfig(ctx context.Context, hc hostconfigcap.Service, cfg *Config) {
 	//   - field_mapping：保留 defaultFieldMapping 中未覆盖的键（尤其是需求2 的 applicationId/interview_round
 	//     等组合键列），避免运营只配了需求1.1 候选人列时丢失需求2 列导致面试同步守卫失败；
 	//   - report_field_mapping：需求3 评分列映射独立于 field_mapping，只替换运营显式配置的 Moka 报表列标题；
-	//   - report_api_field_mapping：需求3 报表评分表基础字段列映射，只替换运营显式配置的逻辑字段键。
+	//   - report_api_field_mapping：需求3 人才台账报表基础字段列映射，只替换运营显式配置的逻辑字段键。
 	mergeMappingConfig(ctx, sc, keyFieldMapping, &cfg.FieldMapping, defaultFieldMapping)
 	mergeMappingConfig(ctx, sc, keyReportFieldMapping, &cfg.ReportFieldMapping, defaultReportFieldMapping)
 	mergeMappingConfig(ctx, sc, keyReportAPIFieldMapping, &cfg.ReportAPIFieldMapping, defaultReportAPIFieldMapping)

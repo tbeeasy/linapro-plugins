@@ -1,5 +1,5 @@
-// Package job 实现 linapro-recruit-pipeline 插件的报表评分回写定时任务（需求3）。
-// 报表评分表的一行由两路数据按 applicationId 合并而成：
+// Package job 实现 linapro-recruit-pipeline 插件的人才台账报表回写定时任务（需求3）。
+// 人才台账报表的一行由两路数据按 applicationId 合并而成：
 //   - 基础字段与名单：EhrApplications 按「面试阶段 × 归档状态」两次拉取（未归档 7 天、已归档 2 天），
 //     列映射来自 config.ReportAPIFieldMapping；
 //     招聘HR 走 basicInfo.owner.employeeId → empcap 解析 open_id 的人员列旁路；
@@ -7,7 +7,7 @@
 //   - 评分字段：Moka 招聘报表（GetReportData），列映射来自 config.ReportFieldMapping，
 //     key 为 Moka 报表列标题（源）、value 为飞书目标列名，只负责评分列。
 //
-// 名单以 EhrApplications 为准：报表独有的 applicationId 若在报表评分表中已存在，只更新其评分列
+// 名单以 EhrApplications 为准：报表独有的 applicationId 若在人才台账报表中已存在，只更新其评分列
 // （基础字段不刷新）；既不在名单、表中也没有的只记 warning，不新建。已写入后被归档或移出阶段的
 // 行基础字段保持不动；评分列只要报表仍提供就继续更新。
 // 两路合并为期望行后统一经 planDiff 比差，最终至多一次 BatchCreate + 一次 BatchUpdate。
@@ -51,7 +51,7 @@ const (
 	sourceNameBossApplySuffix  = "-投"
 )
 
-// reportColumns 保存从 report_field_mapping 解析出的报表评分表列映射。
+// reportColumns 保存从 report_field_mapping 解析出的人才台账报表列映射。
 // report_field_mapping 的 key 为 Moka 报表列标题（源），value 为飞书目标列名，
 // 按 key 定位 Moka 列 dataIndex、按 value 回写飞书列。
 type reportColumns struct {
@@ -98,7 +98,7 @@ type reportScoreStats struct {
 	dropped  int // 名单与表内都没有：丢弃，不新建
 }
 
-// resolveReportColumns 从 report_field_mapping 解析报表评分表列映射。
+// resolveReportColumns 从 report_field_mapping 解析人才台账报表列映射。
 // 「申请」的 value 作为唯一键飞书列名（未配置回退默认「applicationId」），其余键作为评分列。
 // value 为空的项跳过（未映射目标列）。
 func resolveReportColumns(m map[string]string) reportColumns {
@@ -133,14 +133,14 @@ func resolveReportAPIColumns(m map[string]string) reportAPIColumns {
 	}
 }
 
-// RunReportSync 执行需求3 报表评分回写：拉取 EhrApplications 名单与基础字段、合并报表评分，
-// 与报表评分表现有记录做字段级比对后统一批量写入。
+// RunReportSync 执行需求3 人才台账报表回写：拉取 EhrApplications 名单与基础字段、合并报表评分，
+// 与人才台账报表现有记录做字段级比对后统一批量写入。
 //   - report_bitable_table_id 未配置 → 记录 warn 并跳过本轮，不发起任何网络调用、不回退候选人决策表；
 //   - EhrApplications 任一次拉取失败 → 返回 error，本轮不写入（名单不完整时不做部分回写）；
 //   - recruit_report_ids 为空、单个报表失败、通过日期或招聘HR 解析失败 → 记录 warn 后降级，
 //     不阻断其余列写入。
 func RunReportSync(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client) error {
-	// 报表评分表不回退候选人决策表：未配置 report_bitable_table_id 时直接跳过，
+	// 人才台账报表不回退候选人决策表：未配置 report_bitable_table_id 时直接跳过，
 	// 避免把报表评分误写进候选人决策表。
 	if cfg.ReportBitableTableID == "" {
 		logger.Warningf(ctx, "report-sync: report_bitable_table_id 未配置, 跳过本轮")
@@ -274,14 +274,14 @@ func planReportSync(
 }
 
 // fetchReportApplications 按 design D2 发起两次 EhrApplications 调用并按 applicationId 归并去重：
-// 面试阶段未归档回溯 config.ReportUnarchivedLookback，面试阶段已归档回溯 config.ReportArchivedLookback。
+// 面试阶段未归档回溯 cfg.ReportUnarchivedLookback，面试阶段已归档回溯 cfg.ReportArchivedLookback（均可经 sys_config 按天调整）。
 // 只传 applicationAppliedAtStartTime（Unix 毫秒字符串），不传结束时间；翻页由共享库按 next 游标完成。
 // 名单只覆盖面试阶段：尚在用人部门筛选的申请不进本表。applicationId 为 0 的条目记 warning 并跳过。
 // 任一次调用失败即返回 error，避免以不完整名单回写。
 func fetchReportApplications(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client, now time.Time) ([]mokabackend.EhrApplication, error) {
 	queries := []reportApplicationQuery{
-		{stageID: cfg.InterviewStageID, archived: false, lookback: config.ReportUnarchivedLookback},
-		{stageID: cfg.InterviewStageID, archived: true, lookback: config.ReportArchivedLookback},
+		{stageID: cfg.InterviewStageID, archived: false, lookback: cfg.ReportUnarchivedLookback},
+		{stageID: cfg.InterviewStageID, archived: true, lookback: cfg.ReportArchivedLookback},
 	}
 
 	var (
@@ -491,7 +491,7 @@ func applyPassDates(rows []desiredRow, firstAccept map[string]int64, existingRow
 // mergeReportScores 把评分列并入同一 applicationId 的基础字段期望行。同名列以基础字段为准
 // （评分列正常不会与基础列重名；唯一键列两侧同值）。
 // 报表命中、但本轮不在接口名单里的 applicationId（scores 中未出现在 rows 的键）追加为「仅评分列」
-// 的期望行：它们只可能命中报表评分表已有记录，因此只会产生更新，不会新建，也不会刷新基础字段。
+// 的期望行：它们只可能命中人才台账报表已有记录，因此只会产生更新，不会新建，也不会刷新基础字段。
 // 追加顺序按键排序，保证输出稳定。
 func mergeReportScores(rows []desiredRow, scores map[string]lark.WriteRow) []desiredRow {
 	index := make(map[string]int, len(rows))
@@ -594,7 +594,7 @@ func buildReportDesired(ctx context.Context, rows []map[string]any, colIndex map
 
 // collectReportScores 遍历 cfg.RecruitReportIDs 逐表拉取报表评分，按 applicationId 归并为评分列：
 // 同一 applicationId 在多个报表命中时，同列后出现的报表覆盖先出现的值（按配置顺序）。
-// 采纳范围是「接口名单 listed」∪「报表评分表已有记录 existing」：前者用于新建与更新，后者只更新评分列。
+// 采纳范围是「接口名单 listed」∪「人才台账报表已有记录 existing」：前者用于新建与更新，后者只更新评分列。
 // 两者都没有的 applicationId 按报表聚合记一条 warning（含报表 ID 与最多 reportOnlySampleSize 个样例），
 // 不新建。recruit_report_ids 为空、单个报表拉取失败、无行数据、缺少「申请」列或无待同步评分列时
 // 记录日志并跳过该部分，不阻断基础字段回写。
@@ -662,7 +662,7 @@ func collectReportScores(ctx context.Context, cfg *config.Config, mokaClient *mo
 			maps.Copy(scores[d.key], d.fields)
 		}
 		if len(reportDropped) > 0 {
-			logger.Warningf(ctx, "report-sync: reportId=%d 有 %d 个 applicationId 既不在接口名单、也不在报表评分表中, 不新建; 样例(最多 %d 个)=%v",
+			logger.Warningf(ctx, "report-sync: reportId=%d 有 %d 个 applicationId 既不在接口名单、也不在人才台账报表中, 不新建; 样例(最多 %d 个)=%v",
 				reportID, len(reportDropped), reportOnlySampleSize, head(reportDropped, reportOnlySampleSize))
 		}
 		// 整张报表都与名单和表内记录无交集时，单看一侧的样例无法判断是「取值不同」还是「ID 形态不同」，

@@ -106,13 +106,13 @@ func registerInterviewSync(ctx context.Context, registrar pluginhost.JobsRegistr
 	)
 }
 
-// registerReportSync 注册需求3 报表评分回写。
+// registerReportSync 注册需求3 人才台账报表回写。
 func registerReportSync(ctx context.Context, registrar pluginhost.JobsRegistrar, services capability.Services) error {
 	return registrar.AddWithMetadata(ctx,
 		fmt.Sprintf("0 */%d * * * *", config.ReportSyncIntervalMinutes(ctx, services)),
 		"linapro-recruit-pipeline-report-sync",
-		"报表评分回写",
-		"定时从 Moka 拉取面试阶段申请（未归档与已归档），合并报表评分后回写报表评分表",
+		"人才台账报表回写",
+		"定时从 Moka 拉取面试阶段申请（未归档与已归档），合并报表评分后回写人才台账报表",
 		func(jobCtx context.Context) error {
 			return runWithConfig(jobCtx, services, func(cfg *config.Config) error {
 				if err := job.RunReportSync(jobCtx, cfg, mokaClient(cfg)); err != nil {
