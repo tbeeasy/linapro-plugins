@@ -6,8 +6,11 @@ package hcm
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -72,7 +75,7 @@ func TestListEmployees_SinglePage(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(srv.URL)
-	list, total, err := c.ListEmployees(context.Background(), 1, 200)
+	list, total, err := c.ListEmployees(context.Background(), EmployeeQuery{PageNum: 1, PageSize: 200})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -194,7 +197,7 @@ func TestEmployeeStatus_IDPriorityOverText(t *testing.T) {
 			defer srv.Close()
 
 			c := newTestClient(srv.URL)
-			list, _, err := c.ListEmployees(context.Background(), 1, 1)
+			list, _, err := c.ListEmployees(context.Background(), EmployeeQuery{PageNum: 1, PageSize: 1})
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -216,8 +219,103 @@ func TestListEmployees_APIError(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(srv.URL)
-	_, _, err := c.ListEmployees(context.Background(), 1, 200)
+	_, _, err := c.ListEmployees(context.Background(), EmployeeQuery{PageNum: 1, PageSize: 200})
 	if err == nil {
 		t.Fatal("expected error for non-200 API code, got nil")
+	}
+}
+
+// TestListEmployees_EmployeeNoFilter 验证按工号过滤时请求体确实带上
+// employeeNoList，且返回结果能正确解析。
+func TestListEmployees_EmployeeNoFilter(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("解析请求体失败: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(batchResponse(1, []map[string]any{
+			{
+				"employee_no":        "GZ000015",
+				"realname":           "吴泽铖",
+				"department":         "广州星嘉/PM中台/PM中台/PM部/工作一室",
+				"department_id":      "1047580",
+				"employee_type":      "正式",
+				"employee_type_id":   1,
+				"employee_status":    "在职",
+				"employee_status_id": 1,
+			},
+		}))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv.URL)
+	list, total, err := c.ListEmployees(context.Background(), EmployeeQuery{
+		PageNum:     1,
+		PageSize:    10,
+		EmployeeNos: []string{"GZ000015"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// 请求体必须带上过滤字段，并与入参一致。
+	noList, ok := gotBody["employeeNoList"]
+	if !ok {
+		t.Fatalf("请求体缺少 employeeNoList 字段: %v", gotBody)
+	}
+	if !reflect.DeepEqual(noList, []any{"GZ000015"}) {
+		t.Errorf("employeeNoList: got %v want [GZ000015]", noList)
+	}
+	if gotBody["pageNum"] != float64(1) || gotBody["pageSize"] != float64(10) {
+		t.Errorf("分页参数: got pageNum=%v pageSize=%v want 1/10", gotBody["pageNum"], gotBody["pageSize"])
+	}
+
+	// 返回结果只含该工号的人。
+	if total != 1 {
+		t.Errorf("total: got %d want 1", total)
+	}
+	if len(list) != 1 {
+		t.Fatalf("list len: got %d want 1", len(list))
+	}
+	if list[0].EmployeeNo != "GZ000015" {
+		t.Errorf("EmployeeNo: got %q want %q", list[0].EmployeeNo, "GZ000015")
+	}
+	if list[0].Department != "广州星嘉/PM中台/PM中台/PM部/工作一室" {
+		t.Errorf("Department: got %q want %q", list[0].Department, "广州星嘉/PM中台/PM中台/PM部/工作一室")
+	}
+}
+
+// TestListEmployees_EmptyFilterOmitsEmployeeNoList 验证 EmployeeNos 为空时
+// 请求体完全不含 employeeNoList，防止空切片被序列化为 employeeNoList:[] 而改变接口语义。
+func TestListEmployees_EmptyFilterOmitsEmployeeNoList(t *testing.T) {
+	var (
+		gotBody map[string]any
+		rawBody string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("读取请求体失败: %v", err)
+		}
+		rawBody = string(b)
+		if err := json.Unmarshal(b, &gotBody); err != nil {
+			t.Errorf("解析请求体失败: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(batchResponse(0, nil))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv.URL)
+	if _, _, err := c.ListEmployees(context.Background(), EmployeeQuery{PageNum: 1, PageSize: 200}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if _, ok := gotBody["employeeNoList"]; ok {
+		t.Errorf("EmployeeNos 为空时请求体不应包含 employeeNoList: %s", rawBody)
+	}
+	if strings.Contains(rawBody, "employeeNoList") {
+		t.Errorf("请求体原始文本不应出现 employeeNoList: %s", rawBody)
 	}
 }

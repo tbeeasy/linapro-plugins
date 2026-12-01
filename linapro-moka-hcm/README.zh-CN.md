@@ -9,7 +9,7 @@ Moka HCM OpenAPI 的精简 Go 客户端，供需要访问 Moka 的源码插件�
 - **认证**（`author.go`）：`HCMCredential`、`Author`接口与`HCMAuth`——Basic 认证头 + MD5withRSA 查询签名。
 - **签名**（`sign.go`）：`CanonicalString`、`Sign`、`Verify`、`ParsePrivateKey`、`BasicAuthHeader`。
 - **客户端**（`client.go`）：`NewClient(baseURL, cred)`与`PostJSON`，按请求应用认证与`apiCode`。
-- **员工**（`employee.go`）：`ListEmployees`（分页）与`ListAllEmployees`（全量分页），走`batch/data`接口。
+- **员工**（`employee.go`）：`ListEmployees`（分页，可按工号过滤）与`ListAllEmployees`（全量分页），走`batch/data`接口。
 - **报表**（`report.go`）：`GetReportData`，返回`ReportHeader`/`ReportData`。
 
 ## 用法
@@ -25,6 +25,13 @@ cred := hcm.HCMCredential{
 }
 client := hcm.NewClient(baseURL, cred)
 employees, err := client.ListAllEmployees(ctx)
+
+// 单页查询，可按工号过滤；EmployeeNos 为空表示不过滤。
+page, total, err := client.ListEmployees(ctx, hcm.EmployeeQuery{
+    PageNum:     1,
+    PageSize:    200,
+    EmployeeNos: []string{"GZ000015"},
+})
 ```
 
 凭据由使用方插件从自己的运行期配置读取，本库与数据库都不保存凭据。

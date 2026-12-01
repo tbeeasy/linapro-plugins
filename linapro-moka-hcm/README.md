@@ -17,8 +17,9 @@ importer as crossing a plugin boundary.
   `ParsePrivateKey`, `BasicAuthHeader`.
 - **Client** (`client.go`) — `NewClient(baseURL, cred)` and `PostJSON`, which
   applies auth and an `apiCode` per request.
-- **Employees** (`employee.go`) — `ListEmployees` (paged) and `ListAllEmployees`
-  (all pages) over `batch/data`.
+- **Employees** (`employee.go`) — `ListEmployees(ctx, EmployeeQuery)` (one page,
+  optionally filtered by `employeeNoList`) and `ListAllEmployees` (all pages)
+  over `batch/data`.
 - **Reports** (`report.go`) — `GetReportData` with `ReportHeader` / `ReportData`.
 
 ## Usage
@@ -34,6 +35,13 @@ cred := hcm.HCMCredential{
 }
 client := hcm.NewClient(baseURL, cred)
 employees, err := client.ListAllEmployees(ctx)
+
+// 单页查询，可按工号过滤；EmployeeNos 为空表示不过滤。
+page, total, err := client.ListEmployees(ctx, hcm.EmployeeQuery{
+    PageNum:     1,
+    PageSize:    200,
+    EmployeeNos: []string{"GZ000015"},
+})
 ```
 
 Credentials are read from the consuming plugin's own runtime configuration and

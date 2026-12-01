@@ -1,5 +1,6 @@
 // 本文件实现 Moka HCM 员工列表接口：ListEmployees 拉取一页员工，
 // ListAllEmployees 按 200 条一页循环翻页直至拉完全量，供员工目录同步消费。
+// ListEmployees 支持按工号过滤（employeeNoList），供入职事件等单点查询场景使用。
 // 只解码同步所需字段（工号、姓名、部门、员工类型、在职状态与日期），
 // 薪资、证件、银行卡等其余字段直接丢弃，不进内存。
 // 注意：batch/data 要求以 userName（操作人邮箱）作为签名查询参数，
@@ -103,13 +104,32 @@ type batchDataEnvelope struct {
 	Data *batchDataPage `json:"data"`
 }
 
+// EmployeeQuery 是 batch/data 的分页与过滤条件。
+// EmployeeNos 为空表示不过滤，此时请求体不包含 employeeNoList 字段。
+type EmployeeQuery struct {
+	PageNum     int      // 页码，从 1 开始
+	PageSize    int      // 每页条数，Moka 上限 200
+	EmployeeNos []string // 按工号过滤；为空表示不过滤
+}
+
+// batchDataRequest 是 batch/data 的请求体。
+// employeeNoList 用 omitempty 保证空过滤条件不会序列化为 employeeNoList:[]，
+// 避免改变「不过滤」的接口语义。
+type batchDataRequest struct {
+	PageSize       int      `json:"pageSize"`
+	PageNum        int      `json:"pageNum"`
+	EmployeeNoList []string `json:"employeeNoList,omitempty"`
+}
+
 // ListEmployees 从 Moka batch/data 拉取一页员工。
-// pageSize 必须 ≤ 200（Moka 限制）。total 是 Moka 上报的总数，
-// 调用方可据此判断是否还有更多页。
-func (c *Client) ListEmployees(ctx context.Context, pageNum, pageSize int) (list []HCMEmployee, total int, err error) {
-	body, err := json.Marshal(map[string]any{
-		"pageSize": pageSize,
-		"pageNum":  pageNum,
+// q.PageSize 必须 ≤ 200（Moka 限制）。total 是 Moka 上报的总数，
+// 调用方可据此判断是否还有更多页。EmployeeNos 非空时按工号过滤，
+// 返回结果只包含命中的员工。
+func (c *Client) ListEmployees(ctx context.Context, q EmployeeQuery) (list []HCMEmployee, total int, err error) {
+	body, err := json.Marshal(batchDataRequest{
+		PageSize:       q.PageSize,
+		PageNum:        q.PageNum,
+		EmployeeNoList: q.EmployeeNos,
 	})
 	if err != nil {
 		return nil, 0, gerror.Wrap(err, "hcm: 序列化 ListEmployees 请求体失败")
@@ -135,7 +155,7 @@ func (c *Client) ListEmployees(ctx context.Context, pageNum, pageSize int) (list
 		return nil, 0, gerror.Wrapf(err, "hcm: 解析 ListEmployees 响应失败：%s", truncate(string(raw), 512))
 	}
 	if env.Code != 200 {
-		return nil, 0, gerror.Newf("hcm: ListEmployees 第 %d 页返回 code=%d msg=%q", pageNum, env.Code, env.Msg)
+		return nil, 0, gerror.Newf("hcm: ListEmployees 第 %d 页返回 code=%d msg=%q", q.PageNum, env.Code, env.Msg)
 	}
 	if env.Data == nil {
 		return nil, 0, nil
@@ -157,7 +177,7 @@ func (c *Client) ListAllEmployees(ctx context.Context) ([]HCMEmployee, error) {
 	const pageSize = 200
 	var all []HCMEmployee
 	for pageNum := 1; ; pageNum++ {
-		page, total, err := c.ListEmployees(ctx, pageNum, pageSize)
+		page, total, err := c.ListEmployees(ctx, EmployeeQuery{PageNum: pageNum, PageSize: pageSize})
 		if err != nil {
 			return nil, err
 		}
