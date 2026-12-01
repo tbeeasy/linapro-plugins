@@ -109,6 +109,10 @@ type ReportMapping struct {
 	// 姓名、不给工号的人员列：姓名先按员工目录换成工号，再走与 PersonFieldEmpNoSources 相同的解析链路。
 	// 同一字段两边都声明时以 PersonFieldEmpNoSources（工号）为准。
 	PersonFieldNameSources map[string]string `json:"personFieldNameSources,omitempty"`
+	// RequiredPersonFields 声明必填的 Bitable 人员字段：任一字段本行解析不出 open_id（含来源列为空）
+	// 时整行跳过，不新增也不更新，已有记录不删除。字段须已在 PersonFieldEmpNoSources 或
+	// PersonFieldNameSources 中声明来源，否则视为配置错误、记 warn 后忽略。仅 shape=flat 生效。
+	RequiredPersonFields []string `json:"requiredPersonFields,omitempty"`
 	// DerivedColumns 列派生规则，在 Plan 前执行。
 	DerivedColumns []DerivedColumn `json:"derivedColumns,omitempty"`
 	// SkipIf 行过滤规则，在列派生之后、Coalesce 之前执行；任一规则命中即丢弃该行。

@@ -43,6 +43,9 @@ type PlanInput struct {
 	// 日期列两侧归一到毫秒、数字列两侧解析为 float64、其余列按文本。为 nil 或某列缺省时
 	// 该列退化为文本比对（与旧行为一致）。
 	FieldTypes map[string]int
+	// RequiredPersonCols 声明必填人员列：任一列本行解析出的 open_id 集合为空时整行跳过，
+	// 不新增也不更新。须是 PersonCols 的子集，由调用方完成配置校验；空表示不因人员列跳行。
+	RequiredPersonCols map[string]struct{}
 }
 
 // CreateOp 表示一条待新增的记录。
@@ -69,7 +72,9 @@ type PlanResult struct {
 	Updates       []UpdateOp
 	Frozen        int
 	SkippedNoName int
-	Intersection  []string
+	// SkippedPersonKeys 是因必填人员列解析不出 open_id 而整行跳过的行键，按出现顺序。
+	SkippedPersonKeys []string
+	Intersection      []string
 }
 
 // Plan 针对已有的多维表格行，为单个报表计算写入计划。
@@ -84,6 +89,8 @@ type PlanResult struct {
 //     （见 fieldEqual：日期比毫秒、数字比 float64、其余比文本）。
 //     若差异非空，仅更新这些差异字段。
 //   - 差异为空 → 冻结（跳过）。
+//   - 任一必填人员列（RequiredPersonCols）解析出的 open_id 集合为空 → 整行跳过，
+//     不新增也不更新，已有记录保持原样。
 //
 // 人员列的身份解析在全链路只发生一次：Plan 内把每个人员列的工号解析为 open_id 集合，
 // 既用于与回读值判等，也直接作为要写入的 open_id 集合产出到 op.Persons（不再交由下游
@@ -100,6 +107,10 @@ func Plan(in PlanInput) PlanResult {
 		}
 		fields := project(row, intersection, in.PersonCols)
 		personIDs := resolvePersonCols(row, intersection, in.PersonCols, in.ResolvePersonIDsByEmployeeNos)
+		if missingRequiredPerson(personIDs, in.RequiredPersonCols) {
+			out.SkippedPersonKeys = append(out.SkippedPersonKeys, name)
+			continue
+		}
 
 		rec, ok := in.Existing[name]
 		if !ok {
@@ -152,6 +163,18 @@ func resolvePersonCols(
 		out[col] = ids
 	}
 	return out
+}
+
+// missingRequiredPerson 报告是否有必填人员列在本行解析出的 open_id 集合为空。
+// resolvePersonCols 只把解析出至少一个 open_id 的列放进 personIDs，故缺键即为空集合；
+// 多工号单元格只要解析出一个 open_id 就算映射成功。
+func missingRequiredPerson(personIDs map[string][]string, required map[string]struct{}) bool {
+	for col := range required {
+		if len(personIDs[col]) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // splitEmployeeNos 把 Moka 侧人员列值拆成工号列表：多个工号以逗号拼接，逐个 trim 后跳过空段。

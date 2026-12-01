@@ -465,3 +465,89 @@ func TestPlan_PersonColumnCreatesWithResolvedIDs(t *testing.T) {
 		}
 	}
 }
+
+// requiredPersonInput 构造必填人员列测试的公共输入：「负责人」为人员列且为必填，
+// 解析器只认识工号 A001、A002，其余工号解析为空。
+func requiredPersonInput(rows []Row, existing map[string]ExistingRecord) PlanInput {
+	return PlanInput{
+		Key:         key1("工号"),
+		ReportCols:  []string{"工号", "部门", "负责人"},
+		TableFields: fieldSet("工号", "部门", "负责人"),
+		Rows:        rows,
+		Existing:    existing,
+		PersonCols:  fieldSet("负责人"),
+		ResolvePersonIDsByEmployeeNos: func(nos []string) []string {
+			known := map[string]string{"A001": "ou_1", "A002": "ou_2"}
+			var ids []string
+			for _, no := range nos {
+				if id, ok := known[no]; ok {
+					ids = append(ids, id)
+				}
+			}
+			return ids
+		},
+		RequiredPersonCols: fieldSet("负责人"),
+	}
+}
+
+// TestPlan_RequiredPersonUnresolvedSkipsRow 验证必填人员列解析不出 open_id 或源值为空时整行跳过，
+// 新增与已有记录都不产生写操作，其余行照常规划。
+func TestPlan_RequiredPersonUnresolvedSkipsRow(t *testing.T) {
+	rows := []Row{
+		{"工号": "E1", "部门": "研发", "负责人": "X999"},
+		{"工号": "E2", "部门": "研发", "负责人": ""},
+		{"工号": "E3", "部门": "销售", "负责人": "A001"},
+	}
+	existing := map[string]ExistingRecord{
+		"E1": {RecordID: "rec1", Fields: Row{"工号": "E1", "部门": "旧部门"}},
+	}
+	p := Plan(requiredPersonInput(rows, existing))
+	if len(p.Updates) != 0 {
+		t.Fatalf("expected no updates, got %+v", p.Updates)
+	}
+	if len(p.Creates) != 1 || p.Creates[0].Name != "E3" {
+		t.Fatalf("expected only E3 created, got %+v", p.Creates)
+	}
+	if got := p.SkippedPersonKeys; len(got) != 2 || got[0] != "E1" || got[1] != "E2" {
+		t.Fatalf("expected skipped keys [E1 E2], got %v", got)
+	}
+}
+
+// TestPlan_RequiredPersonPartialResolveKept 验证多工号单元格只解析出部分 open_id 时不跳行，
+// 按解析结果写入。
+func TestPlan_RequiredPersonPartialResolveKept(t *testing.T) {
+	rows := []Row{{"工号": "E1", "部门": "研发", "负责人": "A001,X999"}}
+	p := Plan(requiredPersonInput(rows, map[string]ExistingRecord{}))
+	if len(p.SkippedPersonKeys) != 0 || len(p.Creates) != 1 {
+		t.Fatalf("expected 1 create without skip, got %+v", p)
+	}
+	if ids := p.Creates[0].Persons["负责人"]; len(ids) != 1 || ids[0] != "ou_1" {
+		t.Fatalf("expected persons [ou_1], got %v", ids)
+	}
+}
+
+// TestPlan_NonRequiredPersonUnresolvedKept 验证未列为必填的人员列解析不到时该列留空、整行照写。
+func TestPlan_NonRequiredPersonUnresolvedKept(t *testing.T) {
+	in := requiredPersonInput([]Row{{"工号": "E1", "部门": "研发", "负责人": "X999"}}, map[string]ExistingRecord{})
+	in.RequiredPersonCols = nil
+	p := Plan(in)
+	if len(p.SkippedPersonKeys) != 0 || len(p.Creates) != 1 {
+		t.Fatalf("expected 1 create without skip, got %+v", p)
+	}
+	if _, ok := p.Creates[0].Persons["负责人"]; ok {
+		t.Fatalf("expected 负责人 left empty, got %v", p.Creates[0].Persons)
+	}
+}
+
+// TestPlan_RequiredPersonNilResolverSkipsAll 验证解析器不可用时，声明了必填人员列的映射全部行跳过。
+func TestPlan_RequiredPersonNilResolverSkipsAll(t *testing.T) {
+	in := requiredPersonInput([]Row{
+		{"工号": "E1", "部门": "研发", "负责人": "A001"},
+		{"工号": "E2", "部门": "研发", "负责人": "A002"},
+	}, map[string]ExistingRecord{})
+	in.ResolvePersonIDsByEmployeeNos = nil
+	p := Plan(in)
+	if len(p.Creates) != 0 || len(p.SkippedPersonKeys) != 2 {
+		t.Fatalf("expected all rows skipped, got %+v", p)
+	}
+}

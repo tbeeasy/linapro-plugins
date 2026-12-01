@@ -6,6 +6,7 @@
 // 同一自然人跨租户的多行按工号去重算一人。0 人或唯一一人无工号时留空跳过；≥2 人重名时同样
 // 留空跳过，并由 RunOnce 在周期末汇总告警——重名时静默取其一就是写错人。
 // 姓名只换成工号，open_id 解析仍在 Plan 内一次完成，不维护第二条身份链路。
+// 映射声明的必填人员字段（requiredPersonFields）也在此校验，跳行判定由 Plan 复用同一次解析完成。
 
 package service
 
@@ -218,6 +219,49 @@ func preparePersonFields(
 			row[fieldName] = value
 		}
 	}
+}
+
+// requiredPersonCols 校验映射声明的必填人员字段，返回本轮有效的必填列集合，供 Plan 判定跳行。
+//
+// 以下情况属于配置错误而非人员映射失败，记 warn 并忽略该项：目标表没有该字段或不是人员类型、
+// 报表列中没有该字段（人员列只在报表列与表字段的交集中写入）、未在工号来源或姓名来源中声明。
+// 若按跳行处理，字段名写错会让整张表静默不同步。无有效项时返回 nil，Plan 不因人员列跳行。
+func requiredPersonCols(
+	ctx context.Context,
+	label string,
+	reportCols []string,
+	fieldTypes map[string]int,
+	m config.ReportMapping,
+) map[string]struct{} {
+	if len(m.RequiredPersonFields) == 0 {
+		return nil
+	}
+	inReport := make(map[string]struct{}, len(reportCols))
+	for _, col := range reportCols {
+		inReport[col] = struct{}{}
+	}
+	var out map[string]struct{}
+	for _, field := range m.RequiredPersonFields {
+		if fieldTypes[field] != larkbitablesdk.TypeUser {
+			logger.Warningf(ctx, "%s %s 必填人员字段 %q 在目标表中不存在或不是人员类型，已忽略", logTag, label, field)
+			continue
+		}
+		if _, ok := inReport[field]; !ok {
+			logger.Warningf(ctx, "%s %s 必填人员字段 %q 不在报表列中，无法写入，已忽略", logTag, label, field)
+			continue
+		}
+		_, byEmpNo := m.PersonFieldEmpNoSources[field]
+		_, byName := m.PersonFieldNameSources[field]
+		if !byEmpNo && !byName {
+			logger.Warningf(ctx, "%s %s 必填人员字段 %q 未声明工号来源或姓名来源，已忽略", logTag, label, field)
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{}, len(m.RequiredPersonFields))
+		}
+		out[field] = struct{}{}
+	}
+	return out
 }
 
 // notifyNameDuplicates 把本轮所有映射的重名姓名汇总成一条运维告警。

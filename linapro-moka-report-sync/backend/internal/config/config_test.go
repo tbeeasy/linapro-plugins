@@ -198,3 +198,23 @@ func TestReportMapping_PersonFieldEmpNoSourcesUnmarshal(t *testing.T) {
 		t.Errorf("姓名来源解析有误: %v", m.PersonFieldNameSources)
 	}
 }
+
+// TestReportMapping_RequiredPersonFieldsUnmarshal 验证必填人员字段的 JSON 反序列化与缺省为空。
+func TestReportMapping_RequiredPersonFieldsUnmarshal(t *testing.T) {
+	var m ReportMapping
+	if err := json.Unmarshal([]byte(`{"reportId": 1, "requiredPersonFields": ["负责人", "面谈人 1"]}`), &m); err != nil {
+		t.Fatalf("反序列化失败: %v", err)
+	}
+	if len(m.RequiredPersonFields) != 2 || m.RequiredPersonFields[0] != "负责人" || m.RequiredPersonFields[1] != "面谈人 1" {
+		t.Errorf("必填人员字段解析有误: %v", m.RequiredPersonFields)
+	}
+
+	var empty ReportMapping
+	if err := json.Unmarshal([]byte(`{"reportId": 1}`), &empty); err != nil {
+		t.Fatalf("反序列化失败: %v", err)
+	}
+	applyMappingDefaults(&empty)
+	if len(empty.RequiredPersonFields) != 0 {
+		t.Errorf("未提供 requiredPersonFields 时应为空, got %v", empty.RequiredPersonFields)
+	}
+}

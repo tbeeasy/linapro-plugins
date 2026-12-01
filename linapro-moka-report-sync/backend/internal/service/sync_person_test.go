@@ -1,10 +1,11 @@
 // sync_person_test.go 验证人员字段的来源解析：工号来源与姓名来源如何把人员字段换成工号、姓名按在职与
 // 去重口径判定（唯一、跨租户同人、离职、重名、无工号），以及重名告警正文的汇总；同时固化人员字段
-// 无法解析时的规划语义（不造成虚假更新，同时保留同一行其他字段的真实更新）。
+// 无法解析时的规划语义（不造成虚假更新，同时保留同一行其他字段的真实更新），以及必填人员字段的配置校验。
 
 package service
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 
 	"lina-plugin-linapro-employee-core/backend/cap/empcap"
 
+	"lina-plugin-linapro-moka-report-sync/backend/internal/config"
 	"lina-plugin-linapro-moka-report-sync/backend/internal/syncer"
 )
 
@@ -257,5 +259,38 @@ func TestBuildNameDuplicateDetail(t *testing.T) {
 	}
 	if got := joinNames(many); !strings.HasSuffix(got, "等 25 个") {
 		t.Errorf("超过上限应截断并注明总数，got %q", got)
+	}
+}
+
+// TestRequiredPersonCols 验证必填人员字段的配置校验：只保留目标表为人员类型、在报表列中、
+// 且声明了工号或姓名来源的字段，其余配置错误项被忽略而不是导致跳行。
+func TestRequiredPersonCols(t *testing.T) {
+	fieldTypes := map[string]int{
+		"负责人":  larkbitablesdk.TypeUser,
+		"面谈人":  larkbitablesdk.TypeUser,
+		"无来源人": larkbitablesdk.TypeUser,
+		"报表外人": larkbitablesdk.TypeUser,
+		"部门":   larkbitablesdk.TypeText,
+	}
+	reportCols := []string{"负责人", "面谈人", "无来源人", "部门"}
+	m := config.ReportMapping{
+		PersonFieldEmpNoSources: map[string]string{"负责人": "负责人工号", "报表外人": "工号"},
+		PersonFieldNameSources:  map[string]string{"面谈人": "面谈人"},
+		RequiredPersonFields:    []string{"负责人", "面谈人", "无来源人", "报表外人", "部门", "表里没有"},
+	}
+
+	got := requiredPersonCols(context.Background(), "test", reportCols, fieldTypes, m)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 valid required cols, got %v", got)
+	}
+	for _, want := range []string{"负责人", "面谈人"} {
+		if _, ok := got[want]; !ok {
+			t.Fatalf("expected %q in required cols, got %v", want, got)
+		}
+	}
+
+	m.RequiredPersonFields = nil
+	if got := requiredPersonCols(context.Background(), "test", reportCols, fieldTypes, m); got != nil {
+		t.Fatalf("expected nil when not configured, got %v", got)
 	}
 }

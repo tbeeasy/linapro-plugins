@@ -46,6 +46,8 @@ type MappingResult struct {
 	Frozen   int
 	Skipped  int
 	Filtered int // 被 skipIf 行过滤丢弃的行数（仅 flat 形态）
+	// PersonUnresolved 是因必填人员字段解析不出 open_id 而整行跳过的行数（仅 flat 形态）。
+	PersonUnresolved int
 	// DuplicateNames 是姓名来源人员列中因在职员工重名而留空的姓名（仅 flat 形态），
 	// 由 RunOnce 在周期末汇总告警。
 	DuplicateNames []string
@@ -111,8 +113,8 @@ func (r *Runner) RunOnce(ctx context.Context) ([]MappingResult, error) {
 		if res.Err != nil {
 			logger.Errorf(ctx, "%s %s 同步失败: %v", logTag, mappingLabel(m), res.Err)
 		} else {
-			logger.Infof(ctx, "%s %s 同步完成：新增=%d 更新=%d 冻结=%d 跳过=%d 过滤=%d",
-				logTag, mappingLabel(m), res.Created, res.Updated, res.Frozen, res.Skipped, res.Filtered)
+			logger.Infof(ctx, "%s %s 同步完成：新增=%d 更新=%d 冻结=%d 跳过=%d 过滤=%d 人员缺失跳过=%d",
+				logTag, mappingLabel(m), res.Created, res.Updated, res.Frozen, res.Skipped, res.Filtered, res.PersonUnresolved)
 		}
 		results = append(results, res)
 	}
@@ -188,7 +190,7 @@ func (r *Runner) syncMappingFlat(
 	spec := syncer.KeySpec{Fields: m.UniqueFields, Sep: m.KeySeparator}
 
 	// 列派生：在 Coalesce 之前执行，使派生列（如年/月）可作为键组成列参与后续匹配。
-	// 派生顺序：Flatten → 列派生 → 行过滤 → Coalesce → Normalize → preparePersonFields → Plan。
+	// 派生顺序：Flatten → 列派生 → 行过滤 → Coalesce → Normalize → preparePersonFields → Plan（含必填人员跳行）。
 	if len(m.DerivedColumns) > 0 {
 		rules := toDeriveRules(ctx, mappingLabel(m), m.DerivedColumns)
 		cols = syncer.ApplyDerivedColumns(rows, cols, rules)
@@ -272,7 +274,13 @@ func (r *Runner) syncMappingFlat(
 		// 强类型比对：按目标表列类型判等（日期比毫秒、数字比 float64、其余比文本），
 		// 修复数字列 "90" vs 回读 "90.0" 被误判为变更而空转重写。
 		FieldTypes: fieldTypes,
+		// 必填人员列：解析不出 open_id 的行整行跳过，判定复用上面的同一次解析。
+		RequiredPersonCols: requiredPersonCols(ctx, mappingLabel(m), cols, fieldTypes, m),
 	})
+	if len(plan.SkippedPersonKeys) > 0 {
+		logger.Infof(ctx, "%s %s 以下行的必填人员字段解析不出 open_id，整行跳过: %s",
+			logTag, mappingLabel(m), joinNames(plan.SkippedPersonKeys))
+	}
 
 	if _, err := larkClient.BatchCreate(ctx, table, toLarkCreates(plan.Creates, fieldTypes), fieldTypes); err != nil {
 		res.Err = err
@@ -287,6 +295,7 @@ func (r *Runner) syncMappingFlat(
 	res.Updated = len(plan.Updates)
 	res.Frozen = plan.Frozen
 	res.Skipped = plan.SkippedNoName
+	res.PersonUnresolved = len(plan.SkippedPersonKeys)
 	return res
 }
 
@@ -554,7 +563,7 @@ func missingPivotColumns(pivotCols []string, tableFields map[string]struct{}) []
 // 做转置，再复用现有 Plan/BatchCreate/BatchUpdate 写入 Bitable。
 //
 //   - 3.2：PivotHeaderColumn / PivotIndexColumn 为空或源报表无 headerColumn 列时记 warn 并跳过本轮映射。
-//   - 3.3：DerivedColumns、PersonFieldEmpNoSources 与 PersonFieldNameSources 非空时忽略并记 warn。
+//   - 3.3：DerivedColumns、PersonFieldEmpNoSources、PersonFieldNameSources 与 RequiredPersonFields 非空时忽略并记 warn。
 //   - 3.4：headerColumn 值重复冲突按 Coalesce 风格记 warn。
 func (r *Runner) syncMappingPivot(
 	ctx context.Context,
@@ -578,7 +587,7 @@ func (r *Runner) syncMappingPivot(
 		return res
 	}
 
-	// 3.3：pivot 不支持 DerivedColumns、PersonFieldEmpNoSources 与 PersonFieldNameSources，有配置时忽略并告警。
+	// 3.3：pivot 不支持 DerivedColumns、PersonFieldEmpNoSources、PersonFieldNameSources 与 RequiredPersonFields，有配置时忽略并告警。
 	if len(m.DerivedColumns) > 0 {
 		logger.Warningf(ctx, "%s %s pivot 形态不支持 derivedColumns，已忽略", logTag, label)
 	}
@@ -587,6 +596,9 @@ func (r *Runner) syncMappingPivot(
 	}
 	if len(m.PersonFieldNameSources) > 0 {
 		logger.Warningf(ctx, "%s %s pivot 形态不支持 personFieldNameSources，已忽略", logTag, label)
+	}
+	if len(m.RequiredPersonFields) > 0 {
+		logger.Warningf(ctx, "%s %s pivot 形态不支持 requiredPersonFields，已忽略", logTag, label)
 	}
 	// pivot 形态本次不接入 skipIf（行过滤语义需作用于转置前的月份行，与 flat 不同，属独立需求）。
 	// 沿用 derivedColumns / personFieldEmpNoSources 的「忽略 + 告警」先例，配置了也不因此失败。

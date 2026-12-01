@@ -118,6 +118,23 @@ plugin:
 
 未配置时只写日志、不推群。同类告警在防抖窗口（`interval`，缺省`30m`）内只推一次；重名不修正时每轮同步都会再提醒。
 
+**必填人员字段**：默认情况下，人员字段解析不出`open_id`只会让这一格留空，整行照常写入。某张表缺了人员就是脏数据时，可用`requiredPersonFields`列出必填的人员字段：
+
+```json
+{
+  "personFieldEmpNoSources": { "负责人": "负责人工号" },
+  "requiredPersonFields": ["负责人"]
+}
+```
+
+- **整行跳过**：任一必填字段本行解析不出`open_id`时，这一行不新增、不更新。来源列为空、姓名未匹配或重名、工号查不到`open_id`都算解析不出。
+- **多人部分成功不跳过**：多个工号只解析出一部分时，按解析出的人写入。
+- **不删除已有记录**：跳过只影响本轮写入，表里已有的同键记录保持原样，历史脏数据需手工清理。
+- **配置错误只告警**：字段在目标表里不存在或不是人员类型、不在报表列中、或没在`personFieldEmpNoSources`/`personFieldNameSources`中声明来源时，记 warn 并忽略这一项，不会因此跳行。
+- **员工服务不可用时整表不写**：本轮工号到`open_id`的映射加载失败时，配置了有效必填字段的映射所有行都会被跳过，下一轮自动恢复。
+
+同步完成日志中的`人员缺失跳过=N`是本轮因此跳过的行数，被跳过行的唯一键另记一条日志。
+
 ### 转置同步（shape: pivot）
 
 适用于「Moka 报表行列与目标 Bitable 行列方向相反」的场景。
@@ -163,7 +180,7 @@ plugin:
 | `keySeparator` | 复合键分隔符，单列键可保留默认 `"-"` |
 
 **pivot 形态的约束：**
-- `derivedColumns`、`personFieldEmpNoSources`与`personFieldNameSources`在 pivot 形态下不生效；若配置则忽略并记录 warn。
+- `derivedColumns`、`personFieldEmpNoSources`、`personFieldNameSources`与`requiredPersonFields`在 pivot 形态下不生效；若配置则忽略并记录 warn。
 - `skipIf` 行过滤在 pivot 形态下不生效；若配置则忽略并记录 warn。
 - `pivotHeaderColumn` 或 `pivotIndexColumn` 未配置、或源报表中不存在 `pivotHeaderColumn` 列时，本轮该映射被跳过（记 warn），其他映射照常执行。
 - 目标 Bitable 表中不存在的月份列值会被忽略（记 warn），不阻断同步。
