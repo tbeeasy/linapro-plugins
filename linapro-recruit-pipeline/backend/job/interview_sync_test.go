@@ -2,9 +2,9 @@
 //   - 组合键工具（compositeKey/roundKey/normalizeID）按 applicationId+groupInterviewId 建索引，
 //     并兼容 Bitable 数字列回读的科学计数法；任一段为空时不可定位。
 //   - syncUnarchived 路径一：未归档候选人逐条面试 upsert，已应约视频面试补视频链接，
-//     未应约取归档原因；同轮次多面试官各自成行；缺 groupInterviewId 的面试跳过；
+//     已取消判未应约且不写未应约原因（存量值保持不动）；同轮次多面试官各自成行；缺 groupInterviewId 的面试跳过；
 //     招聘HR 取 basicInfo.owner 工号经 Persons 旁路写入。
-//   - syncArchived 路径二：已归档候选人仅更新是否应约 + 未应约原因，无匹配行时跳过。
+//   - syncArchived 路径二：已归档候选人仅更新是否应约，无匹配行时跳过。
 //   - beijingYesterdayRange 生成北京时间「昨日0点~当前」范围。
 //
 // 测试自包含且顺序无关：每个测试自行构造 Moka HTTP 替身与配置，不依赖共享状态。
@@ -42,7 +42,6 @@ func defaultTestColumns() interviewColumns {
 		recruitHR:        "招聘HR",
 		videoURL:         "视频面试链接",
 		attendResult:     "是否应约",
-		unattendReason:   "未应约原因",
 	}
 }
 
@@ -171,12 +170,12 @@ func mokaEhrServer(t *testing.T, unarchivedResp, archivedResp, videoResp string,
 	return mokabackend.NewClient(srv.URL, mokabackend.NewBasicAuth(mokabackend.BasicCredential{APIKey: "k"}))
 }
 
-// TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason 验证路径一：
+// TestSyncUnarchived_CreatesAndUpdatesWithVideoAndAttend 验证路径一：
 //   - 已命中组合键的面试走 update；未命中的走 create（补齐 applicationId+groupInterviewId 键列与面试轮次列）。
 //   - 已应约视频面试且 interviewInfo 内链接为空时，调 interview-information 补视频链接。
-//   - 未应约面试写入归档原因作为未应约原因。
+//   - 已取消面试写未应约，且不写未应约原因列（即便候选人带归档原因）。
 //   - 招聘HR 取 basicInfo.owner.employeeId（为空回退 number），同一申请的全部面试行写同一 open_id。
-func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
+func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndAttend(t *testing.T) {
 	// 候选人 A(123，owner 工号 HR01)：初试=已应约视频面试(链接空,需补)；复试=已取消(未应约)。
 	// 候选人 B(456，owner 只有 number=HR02)：初试=已应约现场面试(不调视频接口)。
 	const unarchived = `{"code":200,"msg":"success","data":[
@@ -273,8 +272,8 @@ func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndReason(t *testing.T) {
 	if aFushi.Fields["是否应约"] != attendResultNo {
 		t.Errorf("A复试应为未应约: %q", aFushi.Fields["是否应约"])
 	}
-	if aFushi.Fields["未应约原因"] != "候选人时间冲突" {
-		t.Errorf("A复试未应约原因应取归档原因: %q", aFushi.Fields["未应约原因"])
+	if _, ok := aFushi.Fields["未应约原因"]; ok {
+		t.Errorf("A复试不应再写未应约原因列: %v", aFushi.Fields)
 	}
 	if ids := aFushi.Persons["招聘HR"]; !reflect.DeepEqual(ids, []string{"ou_HR01"}) {
 		t.Errorf("同一申请的每条面试行都应写同一招聘HR: %v", aFushi.Persons)
@@ -422,9 +421,9 @@ func TestSyncUnarchived_NonVideoDoesNotCallVideoAPI(t *testing.T) {
 	}
 }
 
-// TestSyncArchived_OnlyUpdatesAttendAndReason 验证路径二：已归档候选人仅更新是否应约+未应约原因，
-// 命中组合键才更新，无匹配行跳过，且不产生新建行、不写招聘HR。
-func TestSyncArchived_OnlyUpdatesAttendAndReason(t *testing.T) {
+// TestSyncArchived_OnlyUpdatesAttend 验证路径二：已归档候选人仅更新是否应约（带归档原因也不写
+// 未应约原因列），命中组合键才更新，无匹配行跳过，且不产生新建行、不写招聘HR。
+func TestSyncArchived_OnlyUpdatesAttend(t *testing.T) {
 	const archived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":123,"name":"张三","archived":true,"archiveReasons":{"name":"候选人放弃"},"owner":{"employeeId":"HR01"}},
 		 "interviewInfo":[
@@ -455,23 +454,16 @@ func TestSyncArchived_OnlyUpdatesAttendAndReason(t *testing.T) {
 	if u.Fields["是否应约"] != attendResultNo {
 		t.Errorf("初试已取消应为未应约: %q", u.Fields["是否应约"])
 	}
-	if u.Fields["未应约原因"] != "候选人放弃" {
-		t.Errorf("未应约原因应取归档原因对象的 name: %q", u.Fields["未应约原因"])
-	}
-	// 路径二不应写入面试方式/视频链接列，也不写人员列。
-	if _, ok := u.Fields["面试方式"]; ok {
-		t.Errorf("路径二不应更新面试方式列: %+v", u.Fields)
-	}
-	if _, ok := u.Fields["视频面试链接"]; ok {
-		t.Errorf("路径二不应更新视频面试链接列: %+v", u.Fields)
+	if want := (lark.WriteRow{"是否应约": attendResultNo}); !reflect.DeepEqual(u.Fields, want) {
+		t.Errorf("路径二应只更新是否应约一列: got %v want %v", u.Fields, want)
 	}
 	if len(u.Persons) != 0 {
 		t.Errorf("路径二不应写人员列: %v", u.Persons)
 	}
 }
 
-// TestSyncUnarchived_NoChangeFreezes 验证路径一命中现有行且全部列（含日期、姓名、轮次、是否应约、
-// 视频链接、未应约原因、招聘HR）经比对均相等时冻结，不产出更新。
+// TestSyncUnarchived_NoChangeFreezes 验证路径一命中现有行且全部待写列（含日期、姓名、轮次、是否应约、
+// 视频链接、招聘HR）经比对均相等时冻结，不产出更新。
 func TestSyncUnarchived_NoChangeFreezes(t *testing.T) {
 	const unarchived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":456,"name":"李四","archived":false,"owner":{"employeeId":"HR02"}},
@@ -543,9 +535,9 @@ func TestSyncUnarchived_RecruitHRChangeUpdates(t *testing.T) {
 	}
 }
 
-// TestSyncUnarchived_ClearsUnattendReasonOnAttend 验证由未应约转已应约时未应约原因被
-// 无条件写为空串（显式清列），作为差异列纳入更新。
-func TestSyncUnarchived_ClearsUnattendReasonOnAttend(t *testing.T) {
+// TestSyncUnarchived_KeepsStoredUnattendReason 验证未应约原因列停写后：现有行该列残留旧值、
+// 本轮已应约且其余列一致时冻结，不再产出清空该列的更新（改前会把该列写成空串）。
+func TestSyncUnarchived_KeepsStoredUnattendReason(t *testing.T) {
 	const unarchived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":456,"name":"李四","archived":false},
 		 "interviewInfo":[{"groupInterviewId":2001,"round":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":1706522400000,"intervieweeVideoUrl":""}]}
@@ -554,7 +546,7 @@ func TestSyncUnarchived_ClearsUnattendReasonOnAttend(t *testing.T) {
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	// 现有行除未应约原因残留旧值外其余均一致 → 唯一差异列应为未应约原因（清空）。
+	// 现有行除未应约原因残留旧值外其余均与本轮一致。
 	existingRows := map[string]existingRow{
 		compositeKey("456", "2001"): {recordID: "recB1", fields: lark.Row{
 			"申请ID": "456", "groupInterviewId": "2001", "面试轮次": "初试", "面试方式": "现场面试",
@@ -564,18 +556,12 @@ func TestSyncUnarchived_ClearsUnattendReasonOnAttend(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	_, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
-	if len(updates) != 1 {
-		t.Fatalf("应产出 1 条更新（清空未应约原因）, got %d", len(updates))
-	}
-	if len(updates[0].Fields) != 1 {
-		t.Fatalf("更新应只含未应约原因一列, got=%v", updates[0].Fields)
-	}
-	if v, ok := updates[0].Fields["未应约原因"]; !ok || v != "" {
-		t.Fatalf("未应约原因应被清空为空串, got=%v ok=%v", v, ok)
+	if len(creates) != 0 || len(updates) != 0 || frozen != 1 {
+		t.Fatalf("未应约原因存量值不应触发更新, got creates=%d updates=%+v frozen=%d", len(creates), updates, frozen)
 	}
 }
 
@@ -613,7 +599,8 @@ func TestSyncUnarchived_InterviewerSetEquivalentFreezes(t *testing.T) {
 	}
 }
 
-// TestSyncArchived_FreezesWhenNoChange 验证路径二命中行两列均无变化时冻结、不产出更新。
+// TestSyncArchived_FreezesWhenNoChange 验证路径二命中行是否应约无变化时冻结、不产出更新；
+// 现有行未应约原因列的存量值不参与比对。
 func TestSyncArchived_FreezesWhenNoChange(t *testing.T) {
 	const archived = `{"code":200,"msg":"success","data":[
 		{"basicInfo":{"applicationId":123,"name":"张三","archived":true,"archiveReasons":{"name":"候选人放弃"}},
@@ -623,10 +610,10 @@ func TestSyncArchived_FreezesWhenNoChange(t *testing.T) {
 
 	cfg := &config.Config{InterviewStageID: 105021}
 	cols := defaultTestColumns()
-	// 现有行是否应约/未应约原因已与本轮一致 → 冻结。
+	// 现有行是否应约已与本轮一致（未应约原因存的是与归档原因不同的旧值）→ 冻结。
 	existingRows := map[string]existingRow{
 		compositeKey("123", "1001"): {recordID: "recArch1", fields: lark.Row{
-			"申请ID": "123", "groupInterviewId": "1001", "是否应约": attendResultNo, "未应约原因": "候选人放弃",
+			"申请ID": "123", "groupInterviewId": "1001", "是否应约": attendResultNo, "未应约原因": "旧原因",
 		}},
 	}
 
@@ -635,7 +622,7 @@ func TestSyncArchived_FreezesWhenNoChange(t *testing.T) {
 		t.Fatalf("syncArchived: %v", err)
 	}
 	if len(updates) != 0 || frozen != 1 {
-		t.Fatalf("两列均无变化应冻结, got updates=%d frozen=%d", len(updates), frozen)
+		t.Fatalf("是否应约无变化应冻结, got updates=%d frozen=%d", len(updates), frozen)
 	}
 }
 

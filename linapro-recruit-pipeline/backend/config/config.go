@@ -202,8 +202,7 @@ const (
 	FieldKeyInterviewTime    = "interview_time"     // 面试开始时间（startTime）
 	FieldKeyInterviewer      = "interviewer"        // 面试官工号（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId→open_id）
 	FieldKeyVideoURL         = "video_url"          // 视频面试链接（intervieweeVideoUrl）
-	FieldKeyAttendResult     = "attend_result"      // 是否应约（status=已取消 即未应约）
-	FieldKeyUnattendReason   = "unattend_reason"    // 未应约原因（取自 basicInfo.archiveReasons）
+	FieldKeyAttendResult     = "attend_result"      // 是否应约（status=已取消 即未应约，含应约后未到场）
 )
 
 // 需求3 人才台账报表列映射固定的 Moka 报表源列标题键。
@@ -248,8 +247,7 @@ var defaultFieldMapping = map[string]string{
 	FieldKeyInterviewTime:    "面试时间",          // 需求2：面试开始时间（startTime）
 	FieldKeyInterviewer:      "面试官",           // 需求2：面试官人员列（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId 工号→open_id）
 	FieldKeyVideoURL:         "视频面试链接",        // 需求2：视频面试链接（intervieweeVideoUrl）
-	FieldKeyAttendResult:     "是否应约",          // 需求2：是否应约（status=已取消 即未应约）
-	FieldKeyUnattendReason:   "未应约原因",         // 需求2：未应约原因（取自 basicInfo.archiveReasons）
+	FieldKeyAttendResult:     "是否应约",          // 需求2：是否应约（status=已取消 即未应约，含应约后未到场）
 }
 
 // defaultReportFieldMapping 是需求3 人才台账报表回写的默认列映射，独立于 defaultFieldMapping（需求1/2 共用）。

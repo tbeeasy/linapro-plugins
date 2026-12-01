@@ -1,10 +1,14 @@
 // Package job 实现 linapro-recruit-pipeline 插件的面试状态同步定时任务。
 // 需求2 从「面试」阶段分两条路径拉取候选人，权威数据源为 EhrApplications 返回体内的
-// interviewInfo（逐面试轮次），归档原因取 basicInfo.archiveReasons：
+// interviewInfo（逐面试轮次）：
 //   - 路径一（未归档 archived=false）：逐条面试提取面试轮次/方式/时间/视频链接/是否应约，
 //     并按 basicInfo.owner 写招聘HR；已应约且视频面试时调 GetInterviewInformation 补视频链接；
 //     按 applicationId+groupInterviewId upsert。
-//   - 路径二（已归档 archived=true + 昨日0点至今）：仅更新是否应约 + 未应约原因两列，不新建行。
+//   - 路径二（已归档 archived=true + 昨日0点至今）：仅更新是否应约一列，不新建行。
+//
+// 是否应约按面试 status 判定：「已取消」同时涵盖未应约与应约后未到场，均写未应约。
+// 「未应约原因」列不再写入（表内存量值保持原样），归档原因分列方案见
+// docs/design/linapro-recruit-interview-archive-reasons.md（已搁置）。
 //
 // 飞书行以 applicationId 字段 + groupInterviewId 字段组合作为唯一标识。groupInterviewId 在
 // Moka 内全局唯一；同一申请同一轮次可能有多条面试（多名面试官各面一场），轮次名不能作键。
@@ -49,13 +53,12 @@ type interviewColumns struct {
 	recruitHR        string // 招聘HR 人员列（basicInfo.owner.employeeId 工号→open_id）
 	videoURL         string // 视频面试链接列
 	attendResult     string // 是否应约列
-	unattendReason   string // 未应约原因列
 }
 
 // RunInterviewSync 执行需求2 面试状态同步：从面试阶段分未归档/已归档两条路径拉取候选人，
 // 按 applicationId+groupInterviewId 匹配面试状态表现有行，未归档路径 upsert 面试轮次/方式/时间/
 // 视频链接/是否应约/面试官/招聘HR，
-// 已归档路径仅更新是否应约/未应约原因。回写目标为面试状态表（未配置时回退候选人决策表）。
+// 已归档路径仅更新是否应约。回写目标为面试状态表（未配置时回退候选人决策表）。
 func RunInterviewSync(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client) error {
 	cols := resolveInterviewColumns(cfg.FieldMapping)
 	if cols.applicationID == "" || cols.groupInterviewID == "" {
@@ -113,7 +116,7 @@ func RunInterviewSync(ctx context.Context, cfg *config.Config, mokaClient *mokab
 		return err
 	}
 
-	// 路径二：已归档（昨日0点至今）候选人，仅更新是否应约 + 未应约原因（经规划器做差异比对，不新建）。
+	// 路径二：已归档（昨日0点至今）候选人，仅更新是否应约（经规划器做差异比对，不新建）。
 	archivedUpdates, frozenArchived, err := syncArchived(ctx, cfg, mokaClient, existingRows, cols, keyCols, fieldTypes)
 	if err != nil {
 		return err
@@ -153,7 +156,6 @@ func resolveInterviewColumns(m map[string]string) interviewColumns {
 		recruitHR:        m[config.FieldKeyRecruitHR],
 		videoURL:         m[config.FieldKeyVideoURL],
 		attendResult:     m[config.FieldKeyAttendResult],
-		unattendReason:   m[config.FieldKeyUnattendReason],
 	}
 }
 
@@ -208,7 +210,6 @@ func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabac
 	for _, app := range apps {
 		appID := app.BasicInfo.ApplicationID
 		candidateName := app.BasicInfo.Name
-		reason := app.BasicInfo.ArchiveReasonName()
 		// 招聘HR 按申请解析一次，复用到该申请的全部面试行。
 		var hrIDs []string
 		if hrNo := applicationOwnerEmployeeNo(app); hrNo != "" && cols.recruitHR != "" {
@@ -244,13 +245,6 @@ func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabac
 				videoURL = videoLookup.find(appID, round)
 			}
 			setCol(row, cols.videoURL, videoURL)
-			// 未应约原因列无条件写：未应约写归档原因，已应约写空串（显式清列），使该列恒定
-			// 参与差异比对，消除「有时写、有时不写」的比对特例。
-			unattendReason := ""
-			if !attended {
-				unattendReason = reason
-			}
-			setCol(row, cols.unattendReason, unattendReason)
 			// 唯一键列恒定出现：更新时被 keyCols 跳过、新建时作为键列写入。
 			row[cols.applicationID] = strconv.FormatInt(appID, 10)
 			row[cols.groupInterviewID] = strconv.FormatInt(round.GroupInterviewID, 10)
@@ -267,7 +261,7 @@ func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabac
 }
 
 // syncArchived 处理路径二：拉取已归档（昨日0点至今，北京时间）面试阶段候选人，
-// 按 applicationId+groupInterviewId 匹配现有行，仅在是否应约 + 未应约原因两列存在变更时更新，
+// 按 applicationId+groupInterviewId 匹配现有行，仅在是否应约列存在变更时更新，
 // 不新建行。无匹配行或缺 groupInterviewId 的面试直接跳过（不进入规划器，故绝不产出新建）。
 func syncArchived(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client, existingRows map[string]existingRow, cols interviewColumns, keyCols []string, fieldTypes map[string]int) ([]lark.UpdateOp, int, error) {
 	archived := true
@@ -288,7 +282,6 @@ func syncArchived(ctx context.Context, cfg *config.Config, mokaClient *mokabacke
 	var desired []desiredRow
 	for _, app := range apps {
 		appID := app.BasicInfo.ApplicationID
-		reason := app.BasicInfo.ArchiveReasonName()
 		for _, round := range app.Rounds() {
 			key := roundKey(appID, round)
 			// 路径二不新建：无匹配行的面试跳过，不进入规划器。
@@ -297,13 +290,8 @@ func syncArchived(ctx context.Context, cfg *config.Config, mokaClient *mokabacke
 				continue
 			}
 			attended := round.Status != mokabackend.InterviewStatusCancelled
-			// 是否应约 + 未应约原因两列参与差异比对；未应约原因无条件写（已应约时空串=清列）。
+			// 仅是否应约一列参与差异比对；已取消（含应约后未到场）即未应约。
 			row := lark.WriteRow{cols.attendResult: attendLabel(attended)}
-			unattendReason := ""
-			if !attended {
-				unattendReason = reason
-			}
-			setCol(row, cols.unattendReason, unattendReason)
 			desired = append(desired, desiredRow{key: key, fields: row})
 		}
 	}
