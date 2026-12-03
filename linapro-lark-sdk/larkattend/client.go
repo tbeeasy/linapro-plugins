@@ -49,9 +49,10 @@ type groupAPI interface {
 	ListUser(ctx context.Context, req *larksdk.ListUserGroupReq, options ...larkcore.RequestOptionFunc) (*larksdk.ListUserGroupResp, error)
 }
 
-// shiftAPI 是「查询所有班次」的最小接缝。
+// shiftAPI 是「查询班次」的最小接缝。
 type shiftAPI interface {
 	List(ctx context.Context, req *larksdk.ListShiftReq, options ...larkcore.RequestOptionFunc) (*larksdk.ListShiftResp, error)
+	Get(ctx context.Context, req *larksdk.GetShiftReq, options ...larkcore.RequestOptionFunc) (*larksdk.GetShiftResp, error)
 }
 
 // userTaskAPI 是「查询打卡结果」的最小接缝。

@@ -5,6 +5,7 @@ package larkattend
 import (
 	"context"
 
+	"github.com/gogf/gf/v2/errors/gerror"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larksdk "github.com/larksuite/oapi-sdk-go/v3/service/attendance/v1"
 )
@@ -53,6 +54,50 @@ func (c *Client) ListShifts(ctx context.Context) ([]Shift, error) {
 			return shifts, nil
 		}
 	}
+}
+
+// GetShift 按 ID 查询单个班次详情。
+//
+// 用途：本地班次镜像里查不到某个 shift_id 时（HR 当天新建、镜像还没同步）当场补拉一次，
+// 让每日记录仍能按当前班次定义写快照（design D22「四个共用函数」①，任务 8.4f）。
+func (c *Client) GetShift(ctx context.Context, shiftID string) (*Shift, error) {
+	if shiftID == "" {
+		return nil, ErrInvalidArgument
+	}
+	req := larksdk.NewGetShiftReqBuilder().ShiftId(shiftID).Build()
+	var resp *larksdk.GetShiftResp
+	if err := callWithBackoff(ctx, c.sleepOrDefault(), "attendance.shifts.get",
+		func() (*larkcore.ApiResp, larkcore.CodeError, error) {
+			r, callErr := c.shifts.Get(ctx, req)
+			resp = r
+			if r == nil {
+				return nil, larkcore.CodeError{}, callErr
+			}
+			return r.ApiResp, r.CodeError, callErr
+		}); err != nil {
+		return nil, err
+	}
+	if resp == nil || resp.Data == nil {
+		return nil, gerror.New("larkattend: 查询班次详情响应缺少 data")
+	}
+	shift := convertShiftData(resp.Data)
+	return &shift, nil
+}
+
+// convertShiftData 把「查询班次详情」的响应投影为本包的 Shift。
+//
+// 详情与列表的字段名一致，但 SDK 里是两个不同的结构体，因此各自投影一次；两者都走 convertShift，
+// 保证同一份解析口径。
+func convertShiftData(data *larksdk.GetShiftRespData) Shift {
+	return convertShift(&larksdk.Shift{
+		ShiftId:           data.ShiftId,
+		ShiftName:         data.ShiftName,
+		IsFlexible:        data.IsFlexible,
+		FlexibleMinutes:   data.FlexibleMinutes,
+		PunchTimeRule:     data.PunchTimeRule,
+		RestTimeRule:      data.RestTimeRule,
+		LateOffLateOnRule: data.LateOffLateOnRule,
+	})
 }
 
 // convertShift 把 SDK 的班次投影为本包的 Shift。
