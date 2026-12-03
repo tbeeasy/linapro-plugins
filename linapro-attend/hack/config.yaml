@@ -1,0 +1,41 @@
+# 插件开发期工具配置，仅用于本地开发环境。
+# https://goframe.org/docs/cli
+gfcli:
+  gen:
+    dao:
+      # GoFrame 代码生成工作目录固定为插件 backend/，生成结果落在 backend/internal/{dao,model}。
+      # tables 与 removePrefix 必须使用完整插件 ID 前缀（plugin_linapro_attend_），
+      # 否则生成的 DAO 会带上插件前缀，与插件内其它表引用风格不一致。
+      - link: "pgsql:postgres:postgres@tcp(127.0.0.1:5432)/linapro?sslmode=disable"
+        path: "internal"
+        tables: >-
+          plugin_linapro_attend_flow,
+          plugin_linapro_attend_daily,
+          plugin_linapro_attend_holiday,
+          plugin_linapro_attend_group,
+          plugin_linapro_attend_shift,
+          plugin_linapro_attend_document,
+          plugin_linapro_attend_leave_balance,
+          plugin_linapro_attend_comp_grant,
+          plugin_linapro_attend_leave_deduction,
+          plugin_linapro_attend_emp_ext,
+          plugin_linapro_attend_notify_recipient,
+          plugin_linapro_attend_notify_log
+        removePrefix: "plugin_linapro_attend_"
+        importPrefix: "lina-plugin-linapro-attend/backend/internal"
+        descriptionTag: true
+        noModelComment: true
+        stdTime: true
+        typeMapping:
+          timestamp:
+            type: "*time.Time"
+            import: time
+          "timestamp without time zone":
+            type: "*time.Time"
+            import: time
+          timestamptz:
+            type: "*time.Time"
+            import: time
+          "timestamp with time zone":
+            type: "*time.Time"
+            import: time

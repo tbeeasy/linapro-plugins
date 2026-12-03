@@ -1,0 +1,90 @@
+# 插件唯一标识，必须在宿主和源码插件目录中保持唯一，并使用 `kebab-case` 命名风格。
+id: linapro-attend
+
+# 插件显示名称，用于插件管理页面、开发文档和展示。
+name: 考勤
+
+# 插件语义化版本号，当前示例统一使用带 `v` 前缀的写法。
+version: v0.1.0
+
+# 插件类型枚举。`source` 表示随宿主源码编译交付；`dynamic` 表示作为运行时动态插件产物加载。
+# 本插件需要 Redis 待归属队列、定时任务与事件回调，走源码插件形态（design D1）。
+type: source
+
+# 插件分发治理枚举。`managed` 表示本领域插件通过插件管理显式治理，宿主启动不会自动安装。
+distribution: managed
+
+# 多租户作用域枚举。考勤数据按租户隔离：飞书应用、排班、流水、单据都归属具体租户。
+scope_nature: tenant_aware
+
+# 多租户支持标记。每张业务表都带 `tenant_id`，按租户独立安装与启用。
+supports_multi_tenant: true
+
+# 默认安装模式枚举。`tenant_scoped` 表示按租户独立启用或禁用。
+default_install_mode: tenant_scoped
+
+# 插件说明，概述能力边界（不超过 512 字符，超限会导致宿主启动失败）。
+description: |
+  正式考勤插件：飞书负责打卡采集与审批流，判定、统计、单据全部在本地完成。
+  - 打卡流水接入：接收 attendance.user_flow.created_v1 事件，按 record_id 幂等落库，
+    经 Redis 待归属队列批量读取飞书 user_tasks 后本地重算，每日对账兜底；
+  - 本地判定：迟到、早退、严重迟到、缺卡、外勤卡，阈值与休息段取飞书班次快照；
+  - 节假日日历按租户、按考勤周期（上月 26 日至本月 25 日）维护例外日期；
+  - 请假与加班单据员工端发起、飞书审批、本地入账（补卡走飞书原生）；
+  - 月度汇总（出勤天数与异常次数）、打卡提醒（linapro-lark-push 考勤分组）、漏打卡短信提醒。
+  依赖 linapro-employee-core 的 empcap 做员工端鉴权与身份解析。
+
+# 插件作者或归属团队。
+author: linapro
+
+# 插件许可证标识。
+license: Apache-2.0
+
+# 插件依赖声明。`plugins` 声明插件间依赖。
+dependencies:
+  plugins:
+    # 员工目录与 lark_identity(app_id, user_id) → emp_id 身份映射、员工端 empcap.EmpAuth 鉴权，以及入职事件调用的单员工同步 empcap.SyncEmployeeByLarkOpenID。
+    - id: linapro-employee-core
+      version: ">=0.1.0"
+    # 打卡提醒走 lark-push 的考勤分组（push_groups.linapro-attend）；禁用时打卡提醒跳过，不报错。
+    - id: linapro-lark-push
+      version: ">=0.1.0"
+
+# 管理端菜单与按钮权限点（perms 与接口 g.Meta 的 permission 一一对应）。
+menus:
+  - key: plugin:linapro-attend:attend
+    name: 考勤管理
+    path: attend
+    icon: lucide:calendar-clock
+    type: D
+    sort: 14
+    visible: 1
+    remark: 考勤插件管理端入口
+  # 打卡流水：飞书打卡流水查询，以及「按日期区间重拉」入口（任务 9.5 / 8.4d）。
+  - key: plugin:linapro-attend:attend:flows
+    parent_key: plugin:linapro-attend:attend
+    name: 打卡流水
+    path: /attend/flows
+    component: system/plugin/dynamic-page
+    perms: linapro-attend:flow:list
+    icon: lucide:fingerprint
+    type: M
+    sort: 1
+    visible: 1
+    remark: 飞书打卡流水查询与按日期区间重拉
+  # 按钮权限点：按日期区间重拉（含查询当前考勤周期，用于判断能否强制刷新）。
+  - key: plugin:linapro-attend:attend:flows:repull
+    parent_key: plugin:linapro-attend:attend:flows
+    name: 按日期区间重拉
+    perms: linapro-attend:flow:repull
+    type: B
+    sort: 1
+
+# 本插件不启用 i18n：一期只服务中文租户，dc/eg 与页面文案直接写中文（design D1）。
+# 缺少该配置或 `enabled` 不为 `true` 时按单语言插件治理，无需维护 manifest/i18n 资源。
+i18n:
+  enabled: false
+  default: zh-CN
+  locales:
+    - locale: zh-CN
+      nativeName: 简体中文

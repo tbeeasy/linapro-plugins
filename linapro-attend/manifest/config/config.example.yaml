@@ -1,0 +1,37 @@
+# linapro-attend 运行期配置模板。
+# 注意：真实凭据不写在这里，统一登记在宿主 config.yaml 的顶层 `_anchors`，
+# 本插件的 config.yaml 段用 YAML 别名（*attend_hegs_app_id 等）引用，避免凭据写两遍。
+# 本文件只描述插件自己的配置结构，不作为运行时默认值。
+
+# 飞书考勤应用：两个应用各一套凭据与事件校验 Token。
+# app_id 必须与 _anchors 中登记的身份应用一致；一个应用最多配置 2 个回调地址。
+lark_apps:
+  - app_id: ""
+    secret_key: ""
+    # 飞书开发者后台「事件订阅」页的 Verification Token，回调按 header.token 比对。
+    verification_token: ""
+    # 一期采用明文订阅；配置项保留加密开关以备后用（design D2 / flow-ingest 规范）。
+    encrypt_key: ""
+    name: ""
+
+# 请假 / 加班 / 弹性调休的飞书审批定义 code 不在本文件：放 sys_config 平台行
+# plugin.linapro-attend.approval（JSON，按 app_id 分组，design D9 / D14），控件 id 提交时按控件名查询，不配置。
+
+# Redis：必填（design D15）。待归属队列与单据员工锁共用这一套连接参数（只建一个连接池）；
+# address 为空时插件注册直接失败，不再降级为「只落库 + 每日对账」。
+redis:
+  address: "127.0.0.1:6379"
+  pass: ""
+  db: 0
+  # 待归属标记的安全网 TTL，带单位的时长字符串（如 72h）。
+  pending_ttl: "72h"
+  # 归属失败后标记的固定推迟时长，带单位的时长字符串；缺省 30s（design D3）。
+  retry_delay: "30s"
+
+# 运维告警（可选）：共享库 larkalert 的通道配置，宿主 config.template.yaml 里以别名引用 _anchors.ops_alert；
+# 留空则只写日志、不推群（design D17 / D18）。
+alert:
+  app_id: ""
+  secret_key: ""
+  chat_id: ""
+  interval: "30m"
