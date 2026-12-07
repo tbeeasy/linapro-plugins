@@ -83,7 +83,8 @@ watch(rangeInPeriod, (inPeriod) => {
   }
 });
 
-const rules = {
+// Form.useForm 内部会 watch 规则对象，必须传 reactive，传普通对象会触发 Invalid watch source 告警。
+const rules = reactive({
   dateRange: [
     {
       required: true,
@@ -109,7 +110,7 @@ const rules = {
       },
     },
   ],
-};
+});
 
 const { resetFields, validate, validateInfos } = Form.useForm(formState, rules);
 
