@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 )
 
@@ -68,7 +69,7 @@ func TestPrebuildFetchesMissingShift(t *testing.T) {
 		t.Fatalf("应按 id 补拉一次，实际 %+v", fetcher.calls)
 	}
 	row := rowOf(t, store.inserted, 32, workDate)
-	if intOf(t, row.ScheduleStatus, "schedule_status") != int(scheduleShifted) {
+	if intOf(t, row.ScheduleStatus, "schedule_status") != int(docenum.ScheduleShifted) {
 		t.Fatalf("补到班次后应记有班次，实际 %v", row.ScheduleStatus)
 	}
 	if row.ShiftOnTime == nil || !row.ShiftOnTime.Equal(morning(workDate, 9, 30)) {

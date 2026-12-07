@@ -439,7 +439,7 @@ func TestWriteLateOnAllowanceTakesLaterBase(t *testing.T) {
 				},
 				dailies: map[dailyKey]*entity.Daily{
 					{tenantID: testTenant, empID: 47, workDate: previous.Format(dateLayout)}: {
-						ScheduleStatus: int(scheduleShifted), ShiftOffTime: &prevOff, CheckOutTime: &prevOut,
+						ScheduleStatus: int(docenum.ScheduleShifted), ShiftOffTime: &prevOff, CheckOutTime: &prevOut,
 					},
 				},
 			}

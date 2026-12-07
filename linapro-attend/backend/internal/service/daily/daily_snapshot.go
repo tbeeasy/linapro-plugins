@@ -20,6 +20,7 @@ import (
 
 	"lina-core/pkg/logger"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 )
@@ -131,7 +132,7 @@ func (s *serviceImpl) RefreshSnapshot(ctx context.Context, inputs []SnapshotInpu
 		if !input.Force && existing.ScheduleStatus == int(status) && existing.ShiftId == shiftID {
 			continue
 		}
-		if status == scheduleShifted && shiftID != defaultShiftID {
+		if status == docenum.ScheduleShifted && shiftID != defaultShiftID {
 			shifted = append(shifted, i)
 		}
 	}
@@ -168,14 +169,14 @@ func (s *serviceImpl) RefreshSnapshot(ctx context.Context, inputs []SnapshotInpu
 				outcomes[i] = SnapshotUnchanged
 				continue
 			}
-			if status == scheduleShifted && shiftID == defaultShiftID {
+			if status == docenum.ScheduleShifted && shiftID == defaultShiftID {
 				logger.Warningf(txCtx, "linapro-attend：员工 %d 考勤日 %s 排到飞书默认班次 %s，不改这一行，请 HR 修改排班",
 					input.EmpID, input.WorkDate.Format(dateLayout), defaultShiftID)
 				outcomes[i] = SnapshotSkipped
 				continue
 			}
 			var shift *entity.Shift
-			if status == scheduleShifted {
+			if status == docenum.ScheduleShifted {
 				shift = shifts[shiftKey{appID: input.AppID, shiftID: shiftID}]
 				if shift == nil {
 					// 补拉失败，或这一行在预读之后才变成这个班次：保留原快照，等下一次刷新（design D22 ②）。
@@ -214,7 +215,7 @@ func windowClosed(row *entity.Daily, now time.Time) bool {
 func (s *serviceImpl) snapshotRow(
 	existing *entity.Daily,
 	input SnapshotInput,
-	status scheduleStatus,
+	status docenum.ScheduleStatus,
 	shiftID string,
 	shift *entity.Shift,
 	dailies map[dailyKey]*entity.Daily,
@@ -225,11 +226,11 @@ func (s *serviceImpl) snapshotRow(
 	row.ScheduleStatus = int(status)
 	row.GroupId = input.GroupID
 	row.ShiftId = shiftID
-	if status != scheduleShifted {
+	if status != docenum.ScheduleShifted {
 		// 有班次 → 休息日 / 未排班：擦掉快照，两端按新状态定论。
 		clearSnapshot(row)
 		switch status {
-		case scheduleRest:
+		case docenum.ScheduleRest:
 			row.CheckInStatus = int(statusRest)
 			row.CheckOutStatus = int(statusRest)
 		default:

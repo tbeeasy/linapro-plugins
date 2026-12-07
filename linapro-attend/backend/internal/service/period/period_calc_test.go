@@ -146,3 +146,76 @@ func TestCalcPeriodIgnoresTimeOfDay(t *testing.T) {
 		t.Errorf("同一天不同时刻应属于同一周期：%+v vs %+v", first, second)
 	}
 }
+
+// TestCalcNamedPeriod 校验按周期名反算起止日期，与「周期名取结束月份」口径互逆。
+func TestCalcNamedPeriod(t *testing.T) {
+	cases := []struct {
+		name      string
+		period    string
+		startDay  int
+		wantStart time.Time
+		wantEnd   time.Time
+	}{
+		{"默认起始日", "2026-10", DefaultStartDay, date(2026, time.September, 26), date(2026, time.October, 25)},
+		{"跨年周期", "2027-01", DefaultStartDay, date(2026, time.December, 26), date(2027, time.January, 25)},
+		{"起始日为 1 退化为自然月", "2026-02", 1, date(2026, time.February, 1), date(2026, time.February, 28)},
+		{"起始日为 15", "2026-11", 15, date(2026, time.October, 15), date(2026, time.November, 14)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CalcNamedPeriod(tc.period, tc.startDay)
+			if err != nil {
+				t.Fatalf("CalcNamedPeriod 返回错误：%v", err)
+			}
+			if got.Name != tc.period || !got.Start.Equal(tc.wantStart) || !got.End.Equal(tc.wantEnd) {
+				t.Errorf("期望 %s %s~%s，实际 %s %s~%s", tc.period, FormatDate(tc.wantStart), FormatDate(tc.wantEnd),
+					got.Name, FormatDate(got.Start), FormatDate(got.End))
+			}
+		})
+	}
+	for _, bad := range []string{"", "2026-13", "2026-1", "2026/10", "2026-10-01"} {
+		if _, err := CalcNamedPeriod(bad, DefaultStartDay); err == nil {
+			t.Errorf("非法周期名 %q 应返回错误", bad)
+		}
+	}
+	if _, err := CalcNamedPeriod("2026-10", 29); err == nil {
+		t.Error("起始日越界应返回错误")
+	}
+}
+
+// TestDateOf 校验 DateOf 只取年月日并归一到 UTC 零点，不做时区换算。
+func TestDateOf(t *testing.T) {
+	var (
+		utcWithClock = time.Date(2026, time.November, 27, 23, 59, 59, 123456789, time.UTC)
+		shanghai     = time.FixedZone("CST", 8*3600)
+		newYork      = time.FixedZone("EST", -5*3600)
+	)
+	cases := []struct {
+		name string
+		in   time.Time
+		want time.Time
+	}{
+		{"带时分秒纳秒", utcWithClock, date(2026, time.November, 27)},
+		// 东八区本地时间是 12-01 08:30，按该时区的年月日取，不做换算。
+		{"带非 UTC 时区（东八区）", time.Date(2026, time.December, 1, 8, 30, 0, 0, shanghai), date(2026, time.December, 1)},
+		// 西五区本地时间仍是 11-30，若按 UTC 换算会变成 12-01，这里必须保持本地年月日。
+		{"带非 UTC 时区（西五区）", time.Date(2026, time.November, 30, 23, 30, 0, 0, newYork), date(2026, time.November, 30)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DateOf(tc.in)
+			if !got.Equal(tc.want) {
+				t.Errorf("期望 %s，实际 %s", tc.want.Format(time.RFC3339), got.Format(time.RFC3339))
+			}
+			if got.Location() != time.UTC {
+				t.Errorf("时区应为 UTC，实际 %s", got.Location())
+			}
+			if h, m, s := got.Clock(); h != 0 || m != 0 || s != 0 {
+				t.Errorf("时分秒应为 0，实际 %02d:%02d:%02d", h, m, s)
+			}
+			if got.Nanosecond() != 0 {
+				t.Errorf("纳秒应为 0，实际 %d", got.Nanosecond())
+			}
+		})
+	}
+}

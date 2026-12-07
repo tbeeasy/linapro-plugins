@@ -381,7 +381,7 @@ func insertSettleRepullRow(
 	)
 	id, err := dao.Daily.Ctx(ctx).Data(&do.Daily{
 		TenantId: 1, AppId: prefix, EmpId: empID, WorkDate: day,
-		ScheduleStatus: int(scheduleShifted), Status: int(processPending),
+		ScheduleStatus: int(docenum.ScheduleShifted), Status: int(processPending),
 		GroupId: settleRepullGroupID, ShiftId: shiftID, ShiftName: shiftID,
 		ShiftOnTime: &onTime, ShiftOffTime: &offTime,
 		CheckinWindowStart: &onTime, CheckinWindowEnd: &offTime,

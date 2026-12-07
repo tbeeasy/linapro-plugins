@@ -18,6 +18,7 @@ import (
 	"lina-core/pkg/logger"
 	"linapro-lark-sdk/larkattend"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/service/daily"
 )
 
@@ -29,7 +30,7 @@ func (s *serviceImpl) RefreshShifts(ctx context.Context) (*RefreshResult, error)
 		yesterday = today.AddDate(0, 0, -1)
 		result    = &RefreshResult{}
 	)
-	groups, err := s.store.LoadGroups(ctx, []int{int(groupTypeScheduled)})
+	groups, err := s.store.LoadGroups(ctx, []int{int(docenum.GroupTypeScheduled)})
 	if err != nil {
 		logger.Errorf(ctx, "linapro-attend：排班刷新读取考勤组镜像失败，等下一轮：%v", err)
 		return result, nil

@@ -1,12 +1,12 @@
-// 本文件定义每日考勤记录用到的枚举：判定状态、单据覆盖类型、排班状态、处理状态。
+// 本文件定义每日考勤记录在本组件内使用的枚举：判定状态、单据覆盖类型、处理状态。
 //
 // 取值必须与字典（design D13）保持一致：字典类型分别是 linapro_attend_status、
-// linapro_attend_doc_type（覆盖类型复用单据类型的取值）、linapro_attend_schedule_status、
-// linapro_attend_process_status。代码里一律引用这里的常量，禁止散落数字字面量。
-// 这些常量目前只在本组件内使用，因此保持包内可见。
+// linapro_attend_doc_type（覆盖类型复用单据类型的取值）、linapro_attend_process_status。
+// 代码里一律引用这里的常量，禁止散落数字字面量。这些常量目前只在本组件内使用，因此保持包内可见。
 //
-// 单据类型与单据状态（判定覆盖要用）是数字枚举，与单据写入、审批同步共用，定义在 internal/docenum
-// （2026-11-24 决策 2），本组件直接引用，不再保留包内的副本。
+// 跨组件共用的数字枚举定义在 internal/docenum（2026-11-24 决策 2），本组件直接引用、不再保留副本：
+// 单据类型与单据状态（判定覆盖要用）与单据写入、审批同步共用；排班状态（linapro_attend_schedule_status）
+// 与预建、对账（service/daytask）及日历核对（service/holiday）共用。
 package daily
 
 import "lina-plugin-linapro-attend/backend/internal/docenum"
@@ -40,20 +40,6 @@ const (
 // coverNone 表示该端没有被单据覆盖。覆盖类型列（check_in_leave_type / check_out_leave_type）
 // 复用单据类型字典的取值：0=无、docenum.DocTypeLeave=请假、docenum.DocTypeFlexRest=弹性调休。
 const coverNone docenum.DocType = 0
-
-// scheduleStatus 是排班状态，取值由字典 linapro_attend_schedule_status 定义。
-//
-// 三者必须分开：未排班不能当成休息日，未排班不参与缺卡计算。
-type scheduleStatus int
-
-const (
-	// scheduleShifted 有班次，正常上班。
-	scheduleShifted scheduleStatus = 1
-	// scheduleRest 休息日，飞书返回 shift_id="0"。
-	scheduleRest scheduleStatus = 2
-	// scheduleNotScheduled 未排班：飞书没有返回该日、shift_id="-1"，或 group_id="1"（未加入考勤组）。
-	scheduleNotScheduled scheduleStatus = 3
-)
 
 // processStatus 是每日记录的处理状态，取值由字典 linapro_attend_process_status 定义。
 //

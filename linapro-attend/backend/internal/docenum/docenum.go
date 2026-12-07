@@ -1,12 +1,15 @@
-// Package docenum 定义单据与假期台账的数字枚举（design D13，2026-11-24 决策 2）。
+// Package docenum 定义单据、假期台账与每日记录跨组件共用的数字枚举（design D13，2026-11-24 决策 2）。
 //
-// 单据类型、单据状态、假期类型、加班补偿、调休额度状态、扣减状态在表里都是 SMALLINT，取值由字典维护：
-// linapro_attend_doc_type、linapro_attend_doc_status、linapro_attend_leave_type、linapro_attend_ot_comp、
-// linapro_attend_comp_grant_status、linapro_attend_deduction_status。代码一律引用这里的常量，
-// 禁止散落数字字面量。
+// 单据类型、单据状态、假期类型、加班补偿、调休额度状态、扣减状态、排班状态在表里都是 SMALLINT，
+// 取值由字典维护：linapro_attend_doc_type、linapro_attend_doc_status、linapro_attend_leave_type、
+// linapro_attend_ot_comp、linapro_attend_comp_grant_status、linapro_attend_deduction_status、
+// linapro_attend_schedule_status。考勤组类型不是本地字典，取值直接沿用飞书考勤组的 group_type。
+// 代码一律引用这里的常量，禁止散落数字字面量。
 //
-// 本包被判定（service/daily）、单据写入、审批同步与台账共用，因此放在 internal 下独立成包，
-// 避免各组件各自定义一份再互相转换。每日记录的判定结果仍是字符串枚举，留在 service/daily。
+// 本包被判定（service/daily）、单据写入、审批同步、台账、预建与对账（service/daytask）以及
+// 节假日日历的一致性校验（service/holiday）共用，因此放在 internal 下独立成包，
+// 避免各组件各自定义一份再互相转换。每日记录的判定结果（上班 / 迟到的两列状态）仍是本组件私有
+// 的整型枚举，留在 service/daily。
 package docenum
 
 // DocType 是单据类型（字典 linapro_attend_doc_type）。
@@ -148,4 +151,31 @@ const (
 	DeductionReserved DeductionStatus = 1
 	// DeductionDeducted 已扣：审批通过与扣减同事务改为已扣，同时累加额度已用。
 	DeductionDeducted DeductionStatus = 2
+)
+
+// ScheduleStatus 是每日记录的排班状态（字典 linapro_attend_schedule_status）。
+//
+// 三者必须分开：未排班不能当成休息日，未排班不参与缺卡计算。
+type ScheduleStatus int
+
+const (
+	// ScheduleShifted 有班次，正常上班。
+	ScheduleShifted ScheduleStatus = 1
+	// ScheduleRest 休息日，飞书排班返回 shift_id="0"。
+	ScheduleRest ScheduleStatus = 2
+	// ScheduleNotScheduled 未排班：飞书没有返回该日、shift_id="-1"，或 group_id="1"（未加入考勤组）。
+	ScheduleNotScheduled ScheduleStatus = 3
+)
+
+// GroupType 是飞书考勤组类型，取值与飞书考勤组接口的 group_type 字段一致（design D16）。
+//
+// 这一组取值不来自本地字典，而是原样沿用飞书返回的 group_type；一期只有固定班制与排班制，
+// 自由班次（3）不在本插件范围内，不单独定义常量。
+type GroupType int
+
+const (
+	// GroupTypeFixed 固定班制：按时段上下班，节假日日历的一致性校验只统计这类考勤组的成员。
+	GroupTypeFixed GroupType = 0
+	// GroupTypeScheduled 排班制（主播、客服）：按天排班，排班刷新只处理这类考勤组的需打卡成员。
+	GroupTypeScheduled GroupType = 2
 )

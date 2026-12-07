@@ -9,6 +9,7 @@ import (
 
 	"linapro-lark-sdk/larkattend"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/service/daily"
 )
@@ -26,7 +27,7 @@ func TestRefreshOnlyProcessesScheduledGroups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("排班刷新不应返回错误：%v", err)
 	}
-	if !store.queried || len(store.types) != 1 || store.types[0] != int(groupTypeScheduled) {
+	if !store.queried || len(store.types) != 1 || store.types[0] != int(docenum.GroupTypeScheduled) {
 		t.Fatalf("应只查排班制考勤组，实际 %+v", store.types)
 	}
 	if result.Groups != 1 || result.Members != 1 {

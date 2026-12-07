@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/service/attribution"
 )
@@ -42,7 +43,7 @@ func TestPrebuildRestDayRow(t *testing.T) {
 	}
 
 	row := rowOf(t, store.inserted, 21, workDate)
-	if intOf(t, row.ScheduleStatus, "schedule_status") != int(scheduleRest) {
+	if intOf(t, row.ScheduleStatus, "schedule_status") != int(docenum.ScheduleRest) {
 		t.Fatalf("shift_id=0 应记休息日，实际 %v", row.ScheduleStatus)
 	}
 	if intOf(t, row.CheckInStatus, "check_in_status") != int(statusRest) ||
@@ -73,7 +74,7 @@ func TestPrebuildNotInGroupRow(t *testing.T) {
 	}
 
 	row := rowOf(t, store.inserted, 22, workDate)
-	if intOf(t, row.ScheduleStatus, "schedule_status") != int(scheduleNotScheduled) {
+	if intOf(t, row.ScheduleStatus, "schedule_status") != int(docenum.ScheduleNotScheduled) {
 		t.Fatalf("group_id=1 应记未排班，实际 %v", row.ScheduleStatus)
 	}
 	if intOf(t, row.CheckInStatus, "check_in_status") != int(statusNotScheduled) {
@@ -178,7 +179,7 @@ func TestRefreshAttributionAppliesLateOffLateOn(t *testing.T) {
 			TenantId:       testTenant,
 			EmpId:          25,
 			WorkDate:       previous,
-			ScheduleStatus: int(scheduleShifted),
+			ScheduleStatus: int(docenum.ScheduleShifted),
 			ShiftOffTime:   timePtr(morning(previous, 18, 30)),
 			CheckOutTime:   timePtr(morning(previous, 19, 30)),
 		},
@@ -218,7 +219,7 @@ func TestRefreshAttributionIgnoresLateOffLateOnWhenPreviousNotShifted(t *testing
 			TenantId:       testTenant,
 			EmpId:          26,
 			WorkDate:       previous,
-			ScheduleStatus: int(scheduleRest),
+			ScheduleStatus: int(docenum.ScheduleRest),
 			ShiftOffTime:   timePtr(morning(previous, 18, 30)),
 			CheckOutTime:   timePtr(morning(previous, 19, 30)),
 		},
@@ -252,7 +253,7 @@ func TestPrebuildWritesShiftIDForEveryState(t *testing.T) {
 	if stringOf(t, row.ShiftId, "shift_id") != noShiftID {
 		t.Fatalf("应原样保存飞书给出的 shift_id，实际 %v", row.ShiftId)
 	}
-	if intOf(t, row.ScheduleStatus, "schedule_status") != int(scheduleNotScheduled) {
+	if intOf(t, row.ScheduleStatus, "schedule_status") != int(docenum.ScheduleNotScheduled) {
 		t.Fatalf("shift_id=-1 应记未排班，实际 %v", row.ScheduleStatus)
 	}
 }

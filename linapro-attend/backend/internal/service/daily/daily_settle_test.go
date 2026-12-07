@@ -15,6 +15,7 @@ import (
 
 	"linapro-lark-sdk/larkattend"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/opsalert"
 )
@@ -29,7 +30,7 @@ var settleTestDay = time.Date(2026, 11, 19, 0, 0, 0, 0, time.Local)
 func settleTestCandidate(id int64, empID int64, status processStatus, closed time.Time) (*entity.Daily, *entity.Daily) {
 	candidate := &entity.Daily{
 		Id: id, TenantId: testTenant, EmpId: empID, WorkDate: settleTestDay,
-		ScheduleStatus: int(scheduleShifted), GroupId: settleTestGroupID, ShiftId: settleTestShiftID,
+		ScheduleStatus: int(docenum.ScheduleShifted), GroupId: settleTestGroupID, ShiftId: settleTestShiftID,
 		Status: int(processPending), CheckoutWindowEnd: &closed,
 	}
 	latest := *candidate

@@ -14,12 +14,14 @@
 //   - 任务 8.4e：/open/v1/event 按 event_type 分发，contact.user.created_v3（员工入职）交给 service/onboard
 //     在后台请 employee-core 同步该员工（1、5、15 分钟重试，失败告警），成功后预建他当天的记录；
 //   - 任务 8.4d / 9.5：管理端打卡流水列表、按日期区间重拉（GET /flows、POST /flows/repulls）与当前考勤周期
-//     （GET /periods/current），页面在 frontend/pages/flow-management.vue。
+//     （GET /periods/current），页面在 frontend/pages/flow-management.vue；
+//   - 任务组 7：节假日日历——周期列表、周期编辑页明细、整周期覆盖保存与日历/排班一致性校验
+//     （/holidays/periods...），页面在 frontend/pages/holiday-management.vue。
 //
 // 其余页面（9.x）在后续任务组接入。
 //
 // DI 来源：hostConfig、cache 由宿主提供并经 registrar.Services() 传入；Redis 连接池（redisconn）、larksvc、
-// pendingq、doclock、opsalert、flowingest、flowquery、period、shiftsync、daily、ledger、document、approvalsync、attribution、
+// pendingq、doclock、opsalert、flowingest、flowquery、period、holiday、shiftsync、daily、ledger、document、approvalsync、attribution、
 // onboard、cron 在本包注册期各构造一次（飞书客户端与 Redis 连接池都是长生命周期实例；Redis 连接池只建一个，同时注入待归属队列
 // 与单据锁），路由、任务与生命周期回调共用 serviceSet，禁止在请求路径或任务处理函数里重新 New。
 package backend
@@ -43,6 +45,7 @@ import (
 	empdocumentcontroller "lina-plugin-linapro-attend/backend/internal/controller/empdocument"
 	flowcontroller "lina-plugin-linapro-attend/backend/internal/controller/flow"
 	flowingestcontroller "lina-plugin-linapro-attend/backend/internal/controller/flowingest"
+	holidaycontroller "lina-plugin-linapro-attend/backend/internal/controller/holiday"
 	periodcontroller "lina-plugin-linapro-attend/backend/internal/controller/period"
 	shiftsynccontroller "lina-plugin-linapro-attend/backend/internal/controller/shiftsync"
 	"lina-plugin-linapro-attend/backend/internal/doclock"
@@ -57,6 +60,7 @@ import (
 	"lina-plugin-linapro-attend/backend/internal/service/document"
 	"lina-plugin-linapro-attend/backend/internal/service/flowingest"
 	"lina-plugin-linapro-attend/backend/internal/service/flowquery"
+	"lina-plugin-linapro-attend/backend/internal/service/holiday"
 	larksvc "lina-plugin-linapro-attend/backend/internal/service/larksvc"
 	"lina-plugin-linapro-attend/backend/internal/service/ledger"
 	"lina-plugin-linapro-attend/backend/internal/service/onboard"
@@ -81,6 +85,8 @@ type serviceSet struct {
 	shiftSync shiftsync.Service
 	// period 是考勤周期计算服务。
 	period period.Service
+	// holiday 是节假日日历服务，复用同一个 period 实例读取租户的周期起始日。
+	holiday holiday.Service
 	// pending 是打卡流水的待归属队列，使用插件唯一的 Redis 连接池。
 	pending *pendingq.Queue
 	// flowIngest 是飞书事件接入服务（打卡流水与员工入职），回调路由与后续归属 worker 共用。
@@ -137,7 +143,7 @@ func init() {
 	}
 }
 
-// registerRoutes 绑定管理端路由组（考勤组与班次、考勤单据、打卡流水与手动重拉、考勤周期）、员工端路由组（我的单据）与飞书事件回调路由组。
+// registerRoutes 绑定管理端路由组（考勤组与班次、考勤单据、打卡流水与手动重拉、考勤周期、节假日日历）、员工端路由组（我的单据）与飞书事件回调路由组。
 //
 // 管理端路由挂宿主会话鉴权与权限点（权限码声明在接口的 g.Meta 上）；员工端路由挂 empcap.EmpAuth()
 // （员工 JWT，design D10），刻意不挂宿主 Auth / Permission；回调路由走对外路由组，只挂上下文、统一响应与
@@ -175,6 +181,7 @@ func registerRoutes(_ context.Context, registrar pluginhost.HTTPRegistrar) error
 					documentcontroller.NewV1(services.document, caps.BizCtx()),
 					flowcontroller.NewV1(services.flowQuery, services.dayTask, caps.BizCtx()),
 					periodcontroller.NewV1(services.period, caps.BizCtx()),
+					holidaycontroller.NewV1(services.holiday, caps.BizCtx()),
 				)
 			})
 		})
@@ -308,6 +315,7 @@ func pluginServices(caps capability.Services) (*serviceSet, error) {
 		lark:         lark,
 		shiftSync:    shiftSync,
 		period:       periodSvc,
+		holiday:      holiday.New(periodSvc),
 		pending:      pending,
 		flowIngest:   flowingest.New(lark.Apps(), pending, resolveEmpFromLarkIdentity, onboardSvc),
 		onboard:      onboardSvc,

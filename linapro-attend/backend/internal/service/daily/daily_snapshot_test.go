@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 )
 
@@ -162,7 +163,7 @@ func TestRefreshSnapshotClearsSnapshotOnRestDay(t *testing.T) {
 		t.Fatalf("有班变休息应重写，实际 %v", outcomes[0])
 	}
 	row := rowOf(t, store.snapshotted, 44, workDate)
-	if intOf(t, row.ScheduleStatus, "schedule_status") != int(scheduleRest) {
+	if intOf(t, row.ScheduleStatus, "schedule_status") != int(docenum.ScheduleRest) {
 		t.Fatalf("应记休息日，实际 %v", row.ScheduleStatus)
 	}
 	if intOf(t, row.CheckInStatus, "check_in_status") != int(statusRest) ||
@@ -290,7 +291,7 @@ func TestRefreshSnapshotRefreshesRowWithoutWindow(t *testing.T) {
 			TenantId:       testTenant,
 			EmpId:          49,
 			WorkDate:       workDate,
-			ScheduleStatus: int(scheduleRest),
+			ScheduleStatus: int(docenum.ScheduleRest),
 			Status:         int(processDone),
 			ShiftId:        "0",
 			CheckInStatus:  int(statusRest),

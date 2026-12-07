@@ -27,6 +27,7 @@ import (
 	"lina-core/pkg/logger"
 	"linapro-lark-sdk/larkattend"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/pendingq"
@@ -414,11 +415,11 @@ func (s *serviceImpl) buildAttributionRows(
 			}
 			seen[key] = struct{}{}
 			// 休息日 / 未排班：创建时已定论，归属不再改动。
-			if existing.ScheduleStatus != int(scheduleShifted) {
+			if existing.ScheduleStatus != int(docenum.ScheduleShifted) {
 				continue
 			}
 			// 排到默认班次 "9"：不建、不改，告警请 HR 修改排班（design D22）。
-			if status, shiftID := scheduleOfTask(day.task); status == scheduleShifted && shiftID == defaultShiftID {
+			if status, shiftID := scheduleOfTask(day.task); status == docenum.ScheduleShifted && shiftID == defaultShiftID {
 				logger.Warningf(ctx, "linapro-attend：员工 %d 考勤日 %s 的排班是飞书默认班次 %s，归属不写这一行，请 HR 修改排班",
 					day.empID, day.workDate.Format(dateLayout), defaultShiftID)
 				continue

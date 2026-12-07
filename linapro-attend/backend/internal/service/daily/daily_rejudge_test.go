@@ -27,7 +27,7 @@ func shiftedDaily(day time.Time, checkIn, checkOut *time.Time) *entity.Daily {
 		AppId:                    testAppID,
 		EmpId:                    rejudgeEmp,
 		WorkDate:                 day,
-		ScheduleStatus:           int(scheduleShifted),
+		ScheduleStatus:           int(docenum.ScheduleShifted),
 		Status:                   int(processDone),
 		ShiftId:                  "1001",
 		ShiftName:                "标准班",
@@ -73,7 +73,7 @@ func TestRejudgeOnlyRewritesJudgeableDays(t *testing.T) {
 		day5    = day1.AddDate(0, 0, 4)
 		pending = shiftedDaily(day3, timePtr(morning(day3, 9, 40)), nil)
 		rest    = &entity.Daily{TenantId: testTenant, EmpId: rejudgeEmp, WorkDate: day4,
-			ScheduleStatus: int(scheduleRest), Status: int(processDone),
+			ScheduleStatus: int(docenum.ScheduleRest), Status: int(processDone),
 			CheckInStatus: int(statusRest), CheckOutStatus: int(statusRest)}
 		store *fakeStore
 	)
@@ -228,7 +228,7 @@ func TestRejudgeReadsPreviousDaySeparately(t *testing.T) {
 				{tenantID: testTenant, empID: rejudgeEmp, workDate: day.Format(dateLayout)}: row,
 				{tenantID: testTenant, empID: rejudgeEmp, workDate: previous.Format(dateLayout)}: {
 					TenantId: testTenant, EmpId: rejudgeEmp, WorkDate: previous,
-					ScheduleStatus: int(scheduleShifted),
+					ScheduleStatus: int(docenum.ScheduleShifted),
 					ShiftOffTime:   timePtr(morning(previous, 18, 30)),
 					CheckOutTime:   timePtr(morning(previous, 19, 30)),
 				},

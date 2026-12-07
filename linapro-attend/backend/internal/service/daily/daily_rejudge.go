@@ -15,6 +15,7 @@ import (
 
 	"lina-core/pkg/logger"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 )
@@ -121,7 +122,7 @@ func (s *serviceImpl) Rejudge(
 // 下班端要立即按新基准重判（中午已打的卡由早退改为正常并置为已完成，design D21）；还没打卡的保持未判定，
 // 窗口关闭后由缺卡结算（5.8）补缺卡。
 func rejudgeSnapshot(row *entity.Daily) (shiftSnapshot, bool) {
-	if row.ScheduleStatus != int(scheduleShifted) {
+	if row.ScheduleStatus != int(docenum.ScheduleShifted) {
 		return shiftSnapshot{}, false
 	}
 	if row.ShiftOnTime == nil || row.ShiftOffTime == nil || row.CheckinWindowEnd == nil || row.CheckoutWindowEnd == nil {

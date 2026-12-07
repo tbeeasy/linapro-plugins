@@ -52,6 +52,18 @@ func CalcPeriod(date time.Time, startDay int) (Period, error) {
 	}, nil
 }
 
+// CalcNamedPeriod 按周期名（yyyy-MM，取结束月份）计算该周期的起止日期。
+//
+// 名为 Y-M 的周期一定包含 Y-M-01：起始日 s>1 时周期是上月 s 日至本月 s-1 日，s=1 时就是本月，
+// 因此直接复用 CalcPeriod 算 Y-M-01 所在周期，不另写一套边界规则。名称格式不对或起始日越界时返回错误。
+func CalcNamedPeriod(name string, startDay int) (Period, error) {
+	month, err := time.Parse(periodNameLayout, name)
+	if err != nil {
+		return Period{}, gerror.Wrapf(err, "考勤周期名 %q 不是 yyyy-MM 格式", name)
+	}
+	return CalcPeriod(month, startDay)
+}
+
 // previousMonth 返回 year-month 的上一个月，跨年时年份减一。
 func previousMonth(year int, month time.Month) (int, time.Month) {
 	if month == time.January {
@@ -63,6 +75,14 @@ func previousMonth(year int, month time.Month) (int, time.Month) {
 // dateStart 把时间截断到当天的零点（保持原时区）。
 func dateStart(value time.Time) time.Time {
 	return time.Date(value.Year(), value.Month(), value.Day(), 0, 0, 0, 0, value.Location())
+}
+
+// DateOf 取 date 的年月日，归一到 UTC 零点。
+//
+// 只认日历日期，不做时区换算：数据库 DATE 列读回来的时区取决于驱动，调用方不应把它当成某个具体时间点。
+// 周期计算、日历读取与日历核对都用它把日期对齐到同一口径（design D6 / D7）。
+func DateOf(date time.Time) time.Time {
+	return time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC)
 }
 
 // FormatDate 把日期格式化为 yyyy-MM-DD，供日志与展示使用。

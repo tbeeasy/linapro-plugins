@@ -18,6 +18,7 @@ import (
 
 	"lina-core/pkg/logger"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 )
@@ -76,7 +77,7 @@ func (s *serviceImpl) Prebuild(ctx context.Context, inputs []PrebuildInput) ([]P
 		})
 		status, shiftID := scheduleOf(input.GroupID, input.ShiftID)
 		switch {
-		case status != scheduleShifted:
+		case status != docenum.ScheduleShifted:
 			continue
 		case shiftID == defaultShiftID:
 			// 告警不去重：一直报到 HR 改完排班为止（design D22「默认班次 9」）。
@@ -110,7 +111,7 @@ func (s *serviceImpl) Prebuild(ctx context.Context, inputs []PrebuildInput) ([]P
 		}
 		status, shiftID := scheduleOf(input.GroupID, input.ShiftID)
 		var shift *entity.Shift
-		if status == scheduleShifted {
+		if status == docenum.ScheduleShifted {
 			// 走到这里说明不是默认班次，班次要么来自镜像、要么补拉失败已被跳过。
 			shift = shifts[shiftKey{appID: input.AppID, shiftID: shiftID}]
 			if shift == nil {

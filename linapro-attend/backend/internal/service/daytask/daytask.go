@@ -57,15 +57,8 @@ const (
 	RepullMaxEmployees = 200
 )
 
-// groupType 是飞书考勤组类型，取值与飞书 group_type 一致（design D16）。
-//
-// 一期只有固定班制与排班制；自由班次（3）不在本插件范围内，不单独定义常量。
-type groupType int
-
-const (
-	// groupTypeScheduled 是排班制：排班刷新只处理这类考勤组的需打卡成员。
-	groupTypeScheduled groupType = 2
-)
+// 考勤组类型取值与飞书 group_type 一致，统一引用 docenum.GroupType（design D16）：
+// 排班制（docenum.GroupTypeScheduled）的成员由排班刷新处理，固定班制由日历核对统计。
 
 // Service 编排预建、排班刷新、每日对账三个定时任务与管理端手动重拉。
 type Service interface {

@@ -15,6 +15,7 @@ import (
 
 	"linapro-lark-sdk/larkattend"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/pendingq"
@@ -496,7 +497,7 @@ func testDailyWithShift(empID int64, workDate time.Time, shift *entity.Shift) *e
 		TenantId:       testTenant,
 		EmpId:          empID,
 		WorkDate:       workDate,
-		ScheduleStatus: int(scheduleShifted),
+		ScheduleStatus: int(docenum.ScheduleShifted),
 		Status:         int(processPending),
 		ShiftId:        shift.ShiftId,
 	}
@@ -755,7 +756,7 @@ func TestRefreshAttributionPrebuildsMissingDay(t *testing.T) {
 		t.Fatalf("应由预建补建 1 行，实际 %d 次 %d 行", store.insertCalls, len(store.inserted))
 	}
 	inserted := rowOf(t, store.inserted, 7, workDate)
-	if intOf(t, inserted.ScheduleStatus, "schedule_status") != int(scheduleShifted) {
+	if intOf(t, inserted.ScheduleStatus, "schedule_status") != int(docenum.ScheduleShifted) {
 		t.Fatalf("飞书返回有班次时应建有班次记录，实际 %v", inserted.ScheduleStatus)
 	}
 	if intOf(t, inserted.Status, "status") != int(processPending) ||
@@ -915,7 +916,7 @@ func TestRefreshAttributionSkipsRestDay(t *testing.T) {
 			TenantId:       testTenant,
 			EmpId:          11,
 			WorkDate:       workDate,
-			ScheduleStatus: int(scheduleRest),
+			ScheduleStatus: int(docenum.ScheduleRest),
 			Status:         int(processDone),
 			CheckInStatus:  int(statusRest),
 			CheckOutStatus: int(statusRest),

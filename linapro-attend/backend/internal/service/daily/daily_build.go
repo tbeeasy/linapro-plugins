@@ -22,6 +22,7 @@ import (
 
 	"linapro-lark-sdk/larkattend"
 
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/service/shiftsync"
@@ -50,24 +51,24 @@ const noShiftID = "-1"
 //
 // 判断顺序固定：先看是否未加入考勤组，再看休息日与未排班的特殊取值，其余都算有班次。
 // 顺序不能反：未加入考勤组时 shift_id 可能是 "9"，不能被当成有班次。
-func scheduleOf(groupID, shiftID string) (scheduleStatus, string) {
+func scheduleOf(groupID, shiftID string) (docenum.ScheduleStatus, string) {
 	if groupID == notInGroupID {
-		return scheduleNotScheduled, shiftID
+		return docenum.ScheduleNotScheduled, shiftID
 	}
 	switch shiftID {
 	case restShiftID:
-		return scheduleRest, shiftID
+		return docenum.ScheduleRest, shiftID
 	case "", noShiftID:
-		return scheduleNotScheduled, shiftID
+		return docenum.ScheduleNotScheduled, shiftID
 	default:
-		return scheduleShifted, shiftID
+		return docenum.ScheduleShifted, shiftID
 	}
 }
 
 // scheduleOfTask 从 user_tasks 结果取排班状态；飞书没返回该日时记未排班。
-func scheduleOfTask(task *larkattend.UserTask) (scheduleStatus, string) {
+func scheduleOfTask(task *larkattend.UserTask) (docenum.ScheduleStatus, string) {
 	if task == nil {
-		return scheduleNotScheduled, ""
+		return docenum.ScheduleNotScheduled, ""
 	}
 	return scheduleOf(task.GroupID, task.ShiftID)
 }
@@ -117,7 +118,7 @@ func dayStart(day time.Time) time.Time {
 // 只用于「按人预建」的新行，因此不写任何归属列，也不判定：有班次时两端未判定、记录待处理，
 // 等归属 worker 或窗口关闭结算收尾。shift 只在有班次时需要，由调用方保证已取到镜像行。
 func buildPrebuildRow(
-	input PrebuildInput, status scheduleStatus, shiftID string, shift *entity.Shift, now time.Time,
+	input PrebuildInput, status docenum.ScheduleStatus, shiftID string, shift *entity.Shift, now time.Time,
 ) *do.Daily {
 	row := &do.Daily{
 		TenantId:       input.TenantID,
@@ -138,11 +139,11 @@ func buildPrebuildRow(
 		RecalculatedAt:    &now,
 	}
 	switch status {
-	case scheduleNotScheduled:
+	case docenum.ScheduleNotScheduled:
 		row.CheckInStatus = int(statusNotScheduled)
 		row.CheckOutStatus = int(statusNotScheduled)
 		return row
-	case scheduleRest:
+	case docenum.ScheduleRest:
 		row.CheckInStatus = int(statusRest)
 		row.CheckOutStatus = int(statusRest)
 		return row
@@ -368,7 +369,7 @@ func previousCheckout(previous *entity.Daily) *time.Time {
 // previousShiftOff 返回前一天记录的应下班时间；没有记录或当天休息 / 未排班时返回 nil，
 // 此时晚走晚到不放宽（任务 5.3）。
 func previousShiftOff(previous *entity.Daily) *time.Time {
-	if previous == nil || previous.ScheduleStatus != int(scheduleShifted) {
+	if previous == nil || previous.ScheduleStatus != int(docenum.ScheduleShifted) {
 		return nil
 	}
 	return previous.ShiftOffTime

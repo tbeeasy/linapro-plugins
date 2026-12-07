@@ -79,6 +79,32 @@ menus:
     perms: linapro-attend:flow:repull
     type: B
     sort: 1
+  # 节假日日历：按考勤周期维护例外日期（周末、法定节假日、调休补班），任务 7.5 / 9.6。
+  - key: plugin:linapro-attend:attend:holidays
+    parent_key: plugin:linapro-attend:attend
+    name: 节假日日历
+    path: /attend/holidays
+    component: system/plugin/dynamic-page
+    perms: linapro-attend:holiday:list
+    icon: lucide:calendar-days
+    type: M
+    sort: 2
+    visible: 1
+    remark: 按考勤周期维护节假日例外日历
+  # 按钮权限点：打开周期编辑页（查看明细）与日历/排班一致性校验。
+  - key: plugin:linapro-attend:attend:holidays:query
+    parent_key: plugin:linapro-attend:attend:holidays
+    name: 查看周期明细
+    perms: linapro-attend:holiday:query
+    type: B
+    sort: 1
+  # 按钮权限点：整周期覆盖保存。
+  - key: plugin:linapro-attend:attend:holidays:edit
+    parent_key: plugin:linapro-attend:attend:holidays
+    name: 保存周期日历
+    perms: linapro-attend:holiday:edit
+    type: B
+    sort: 2
 
 # 本插件不启用 i18n：一期只服务中文租户，dc/eg 与页面文案直接写中文（design D1）。
 # 缺少该配置或 `enabled` 不为 `true` 时按单语言插件治理，无需维护 manifest/i18n 资源。

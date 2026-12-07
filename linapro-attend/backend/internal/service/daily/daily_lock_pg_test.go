@@ -27,6 +27,7 @@ import (
 	"linapro-lark-sdk/larkattend"
 
 	"lina-plugin-linapro-attend/backend/internal/dao"
+	"lina-plugin-linapro-attend/backend/internal/docenum"
 	"lina-plugin-linapro-attend/backend/internal/model/do"
 	"lina-plugin-linapro-attend/backend/internal/model/entity"
 	"lina-plugin-linapro-attend/backend/internal/pendingq"
@@ -162,7 +163,7 @@ func TestDailyRowLockSerializesAttributionAndSnapshot(t *testing.T) {
 	)
 	id, err := dao.Daily.Ctx(ctx).Data(&do.Daily{
 		TenantId: tenantID, AppId: prefix, EmpId: empID, WorkDate: day,
-		ScheduleStatus: int(scheduleShifted), Status: int(processPending),
+		ScheduleStatus: int(docenum.ScheduleShifted), Status: int(processPending),
 		GroupId: "7647", ShiftId: "1001", ShiftName: "标准班",
 		ShiftOnTime: &onTime, ShiftOffTime: &offTime,
 		CheckinWindowStart: &onTime, CheckinWindowEnd: &checkinEnd,
