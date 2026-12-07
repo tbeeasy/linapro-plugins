@@ -78,6 +78,21 @@ plugin:
 
 See `manifest/config/config.example.yaml` for the full structure. Any change to these values requires a host restart.
 
+### Scheduled-job switches
+
+All jobs are enabled by default. The switches are read once while jobs are registered, so changing them requires a host restart.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `jobs_enabled` | `true` | Master switch. When `false`, no job is declared (useful for local development); the plugin still loads and serves events, routes and manual repull |
+| `prebuild_enabled` | `true` | Daily 00:05 attendance-day prebuild |
+| `attribution_enabled` | `true` | Per-minute punch attribution worker |
+| `settle_enabled` | `true` | Half-hourly window-close settlement |
+| `refresh_enabled` | `true` | Half-hourly shift-snapshot refresh |
+| `reconcile_enabled` | `true` | Daily 04:10 reconciliation |
+
+Disabling one job only stops the host from scheduling it; punch event ingestion, routes and manual repull keep working.
+
 Feishu approval definition codes are not in `config.yaml`: fill in the platform-level parameter `plugin.linapro-attend.approval` on the Parameter Settings page (JSON grouped by Feishu `app_id`, each group holding the `leave` / `ot` / `flex_rest` approval definitions). Control IDs are not configured; each submission looks them up by control name from the approval definition.
 
 Feishu scopes: `attendance:rule:readonly` (groups and shifts), `attendance:task` (flows and `user_tasks`), `approval:instance` (creating approval instances and reading approval definitions), plus the contact scopes for reading user IDs and employment info (the onboarding event carries `user_id` and the employee number), and the `attendance.user_flow.created_v1`, employee onboarding (`contact.user.created_v3`), and approval instance status change (`approval_instance`) event subscriptions. Each app needs the plugin's callback route configured; Feishu allows at most two callback URLs per app.

@@ -14,6 +14,17 @@ lark_apps:
     encrypt_key: ""
     name: ""
 
+# 定时任务开关（全部可选，缺省 true）：在任务注册阶段读取一次，修改后需重启宿主。
+# jobs_enabled 是总开关，置 false 时本插件一个定时任务都不声明——用于本地开发，
+# 避免本地库被线上飞书考勤数据覆盖；插件本身仍正常加载，事件接入、路由与手动重拉不受影响。
+# 单任务开关与总开关同时为 true 时该任务才会注册。
+jobs_enabled: true
+prebuild_enabled: true # 考勤日预建（每天 00:05）
+attribution_enabled: true # 打卡归属 worker（每分钟）
+settle_enabled: true # 窗口关闭结算（每小时 :00 / :30）
+refresh_enabled: true # 排班刷新（每小时 :15 / :45）
+reconcile_enabled: true # 每日对账（每天 04:10）
+
 # 请假 / 加班 / 弹性调休的飞书审批定义 code 不在本文件：放 sys_config 平台行
 # plugin.linapro-attend.approval（JSON，按 app_id 分组，design D9 / D14），控件 id 提交时按控件名查询，不配置。
 

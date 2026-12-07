@@ -78,6 +78,21 @@ plugin:
 
 完整结构见 `manifest/config/config.example.yaml`。修改上述任一值都需要重启宿主。
 
+### 定时任务开关
+
+全部任务缺省开启。开关在任务注册阶段读取一次，修改后需要重启宿主。
+
+| 配置键 | 缺省 | 作用 |
+| --- | --- | --- |
+| `jobs_enabled` | `true` | 总开关。置 `false` 时不声明任何定时任务（用于本地开发），插件本身仍加载，事件接入、路由与手动重拉照常工作 |
+| `prebuild_enabled` | `true` | 考勤日预建（每天 00:05） |
+| `attribution_enabled` | `true` | 打卡归属 worker（每分钟） |
+| `settle_enabled` | `true` | 窗口关闭结算（每小时 :00 / :30） |
+| `refresh_enabled` | `true` | 排班刷新（每小时 :15 / :45） |
+| `reconcile_enabled` | `true` | 每日对账（每天 04:10） |
+
+关闭单个任务只是不再向宿主声明它；打卡事件接入、路由与手动重拉不受影响。
+
 飞书审批定义 code 不在 `config.yaml`：在「参数设置」页填写平台级参数 `plugin.linapro-attend.approval`（JSON，按飞书应用 `app_id` 分组，每组 `leave` / `ot` / `flex_rest` 三张审批定义）。控件 id 不配置，每次提交按控件名称查询审批定义。
 
 飞书开放平台需要申请的权限：`attendance:rule:readonly`（考勤组与班次）、`attendance:task`（流水与 `user_tasks`）、`approval:instance`（创建审批实例、查询审批定义），以及「获取用户 user ID」「获取用户雇佣信息」（员工入职事件带出 `user_id` 与工号）；事件订阅 `attendance.user_flow.created_v1`、员工入职 `contact.user.created_v3` 与审批实例状态变更 `approval_instance`。两个应用各配置插件提供的回调路由，一个应用最多 2 个回调地址。

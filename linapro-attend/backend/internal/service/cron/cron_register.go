@@ -11,6 +11,7 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 
 	"lina-core/pkg/logger"
+	"lina-core/pkg/plugin/capability/hostconfigcap"
 	"lina-core/pkg/plugin/pluginhost"
 )
 
@@ -63,23 +64,44 @@ const (
 )
 
 // Register 注册本插件的全部定时任务。
+//
+// 先看 jobs_enabled 总开关（缺省 true）：关闭时一个任务都不声明，插件其余能力不受影响。
+// 总开关打开时再按各任务的 <job>_enabled 开关逐项决定是否声明，便于只停其中一部分。
 func (s *serviceImpl) Register(ctx context.Context, registrar pluginhost.JobsRegistrar) error {
 	if registrar == nil {
 		return gerror.New("linapro-attend：注册定时任务需要宿主任务注册器")
 	}
-	if err := s.registerPrebuild(ctx, registrar); err != nil {
-		return err
+	// 配置能力缺失或读取失败时按缺省 true 处理，保证线上漏配开关不会停掉全部任务。
+	var hc hostconfigcap.Service
+	if services := registrar.Services(); services != nil {
+		hc = services.HostConfig()
 	}
-	if err := s.registerAttribution(ctx, registrar); err != nil {
-		return err
+	if !jobsEnabled(ctx, hc) {
+		logger.Infof(ctx, "linapro-attend：%s=false，跳过全部定时任务注册", jobsEnabledKey)
+		return nil
 	}
-	if err := s.registerSettle(ctx, registrar); err != nil {
-		return err
+
+	// 注册顺序只决定声明顺序，与各任务的执行时间表无关。
+	jobs := []struct {
+		job      job
+		register func(context.Context, pluginhost.JobsRegistrar) error
+	}{
+		{jobPrebuild, s.registerPrebuild},
+		{jobAttribution, s.registerAttribution},
+		{jobSettle, s.registerSettle},
+		{jobRefresh, s.registerRefresh},
+		{jobReconcile, s.registerReconcile},
 	}
-	if err := s.registerRefresh(ctx, registrar); err != nil {
-		return err
+	for _, item := range jobs {
+		if !jobEnabled(ctx, hc, item.job) {
+			logger.Infof(ctx, "linapro-attend：%s%s=false，跳过该定时任务注册", jobEnabledKeyPrefix, item.job)
+			continue
+		}
+		if err := item.register(ctx, registrar); err != nil {
+			return err
+		}
 	}
-	return s.registerReconcile(ctx, registrar)
+	return nil
 }
 
 // registerReconcile 注册每天 04:10 的每日对账；未装配任务编排服务时不注册。
