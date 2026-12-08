@@ -3,7 +3,7 @@
 // 自己的身份映射，最后回读员工行返回。
 //
 // 刻意不做：离职对账、关联组织（assoc）身份、其他飞书应用的身份——这些仍归
-// 每小时全量同步。两步写入分别按 (tenant_id, 工号) 与 (app_id, open_id) 唯一，
+// 每小时全量同步。两步写入分别按工号（全局唯一）与 (app_id, open_id) 唯一，
 // 与全量同步并发写同一人也安全，因此这里不加锁。
 //
 // 错误口径：可重试（empcap.ErrSyncNotReady）表示员工在 Moka 侧还没就绪或外部
@@ -91,7 +91,8 @@ func (s *Syncer) SyncOne(
 	}
 
 	// 5. 档案覆盖：姓名与三个任职日期都取 Moka。员工表姓名以 Moka 为权威源，
-	//    且它同时是飞书按姓名回填的 JOIN 键——用飞书事件的姓名会与全量同步互相覆盖。
+	//    用飞书事件的姓名会与全量同步互相覆盖。公司变化时写入网关会把该员工
+	//    迁到 tenantID，不会另建一行。
 	//    入职日期本来就不来自飞书，单员工同步当场写全，不等全量同步。
 	empID, err := s.employees.UpsertEmployee(ctx, tenantID, empcap.Profile{
 		Name:             me.Realname,

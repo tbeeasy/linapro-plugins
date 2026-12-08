@@ -42,10 +42,8 @@ func (s *Service) GetByEmployeeNo(ctx context.Context, tenantID int, employeeNo 
 // GetByEmployeeNoAnyTenant 按 Moka 工号跨租户返回一名员工。Moka 工号全公司
 // 唯一，故无需租户即可定位。无存活行匹配时返回 ErrEmployeeNotFound。
 func (s *Service) GetByEmployeeNoAnyTenant(ctx context.Context, employeeNo string) (*empcap.Employee, error) {
-	var e *entity.Employee
-	if err := dao.Employee.Ctx(ctx).
-		Where(do.Employee{MokaEmployeeNo: employeeNo}).
-		Scan(&e); err != nil {
+	e, err := s.findLiveByEmployeeNoAnyTenant(ctx, employeeNo)
+	if err != nil {
 		return nil, err
 	}
 	if e == nil {
@@ -85,8 +83,21 @@ func (s *Service) ListActiveByTenant(ctx context.Context, tenantID int) ([]*empc
 	return s.toEmpcapBatch(ctx, rows)
 }
 
-// findLiveByEmployeeNo 是写入网关与租户内查询共用的按工号查找，
+// findLiveByEmployeeNoAnyTenant 是写入网关与跨租户查询共用的按工号查找。
+// 工号全局唯一（存活行唯一索引 uk_..._emp_moka_no 保证），因此最多命中一行；
+// 不过滤在职状态，离职行同样返回（重新在职时据此恢复，而非新建）。
 // 返回 nil 表示无存活行（不做错误包装，由调用方决定语义）。
+func (s *Service) findLiveByEmployeeNoAnyTenant(ctx context.Context, employeeNo string) (*entity.Employee, error) {
+	var e *entity.Employee
+	err := dao.Employee.Ctx(ctx).
+		Where(do.Employee{MokaEmployeeNo: employeeNo}).
+		Scan(&e)
+	return e, err
+}
+
+// findLiveByEmployeeNo 是租户内查询使用的按工号查找：工号全局唯一，
+// 这里额外带租户条件，只用于「必须属于该租户」的读契约（GetByEmployeeNo）。
+// 返回 nil 表示该租户下无存活行（不做错误包装，由调用方决定语义）。
 func (s *Service) findLiveByEmployeeNo(ctx context.Context, tenantID int, employeeNo string) (*entity.Employee, error) {
 	var e *entity.Employee
 	err := dao.Employee.Ctx(ctx).

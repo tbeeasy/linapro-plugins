@@ -8,9 +8,11 @@ not touch business tables.
 
 ## What it owns
 
-- **Employee table** — internal `EmpID` surrogate key, tenant-scoped,
-  unique on live `(tenant_id, moka_employee_no)`, with `status` for real-time
-  offboarding. Moka HCM is the source of truth for whether an employee exists.
+- **Employee table** — internal `EmpID` surrogate key, globally unique on live
+  `moka_employee_no`, each row belonging to exactly one tenant (`tenant_id`);
+  a company change migrates the row instead of creating another. `status` backs
+  real-time offboarding. Moka HCM is the source of truth for whether an employee
+  exists.
 - **Lark identity mapping (`lark_identity`)** — `(lark_app_id, lark_open_id) →
   emp_id`, plus `lark_user_id` and `id_source` (`own` / `assoc`). One person
   across several Lark enterprises gets one row per identity, all pointing at the

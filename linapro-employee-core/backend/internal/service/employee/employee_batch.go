@@ -16,7 +16,7 @@ import (
 
 // MapByEmployeeNos 按工号集合批量只读查询：一次查询返回「工号 → 员工」映射，
 // 供消费方把一批工号一次性解析为员工，避免在循环内逐条调 GetByEmployeeNo 的 N+1。
-// 仅在传入的 tenantID 范围内匹配（工号在租户内唯一，与 GetByEmployeeNo 的
+// 仅返回归属传入 tenantID 的员工（工号全局唯一，这里额外限定租户，与 GetByEmployeeNo 的
 // (tenantID, employeeNo) 语义一致）。空集合直接返回空 map；未命中的工号不入 map。
 // 不排除离职员工——在职判定由消费方按 Status 自行决定。
 func (s *Service) MapByEmployeeNos(ctx context.Context, tenantID int, employeeNos []string) (map[string]*empcap.Employee, error) {

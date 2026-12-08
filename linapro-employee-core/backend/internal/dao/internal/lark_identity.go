@@ -1,5 +1,5 @@
 // ==========================================================================
-// 代码由 GoFrame CLI 工具生成并维护。请勿编辑。
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
 // ==========================================================================
 
 package internal
@@ -11,15 +11,15 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 )
 
-// LarkIdentityDao 是表 plugin_linapro_employee_core_lark_identity 的数据访问对象。
+// LarkIdentityDao is the data access object for the table plugin_linapro_employee_core_lark_identity.
 type LarkIdentityDao struct {
-	table    string              // table 是 DAO 的底层表名。
-	group    string              // group 是当前 DAO 的数据库配置组名。
-	columns  LarkIdentityColumns // columns 包含表的所有列名，便于使用。
-	handlers []gdb.ModelHandler  // handlers 用于自定义模型修改。
+	table    string              // table is the underlying table name of the DAO.
+	group    string              // group is the database configuration group name of the current DAO.
+	columns  LarkIdentityColumns // columns contains all the column names of Table for convenient usage.
+	handlers []gdb.ModelHandler  // handlers for customized model modification.
 }
 
-// LarkIdentityColumns 定义并存储表 plugin_linapro_employee_core_lark_identity 的列名。
+// LarkIdentityColumns defines and stores column names for the table plugin_linapro_employee_core_lark_identity.
 type LarkIdentityColumns struct {
 	LarkAppId  string // 飞书 App ID（cli_xxx）；标识该 open_id 所属的飞书企业
 	LarkOpenId string // 飞书应用内 open_id；同一 lark_app_id 下唯一
@@ -29,7 +29,7 @@ type LarkIdentityColumns struct {
 	CreatedAt  string // 创建时间
 }
 
-// larkIdentityColumns 保存表 plugin_linapro_employee_core_lark_identity 的列名。
+// larkIdentityColumns holds the columns for the table plugin_linapro_employee_core_lark_identity.
 var larkIdentityColumns = LarkIdentityColumns{
 	LarkAppId:  "lark_app_id",
 	LarkOpenId: "lark_open_id",
@@ -39,7 +39,7 @@ var larkIdentityColumns = LarkIdentityColumns{
 	CreatedAt:  "created_at",
 }
 
-// NewLarkIdentityDao 创建并返回一个新的 DAO 对象，用于表数据访问。
+// NewLarkIdentityDao creates and returns a new DAO object for table data access.
 func NewLarkIdentityDao(handlers ...gdb.ModelHandler) *LarkIdentityDao {
 	return &LarkIdentityDao{
 		group:    "default",
@@ -49,27 +49,27 @@ func NewLarkIdentityDao(handlers ...gdb.ModelHandler) *LarkIdentityDao {
 	}
 }
 
-// DB 获取并返回当前 DAO 的底层原始数据库管理对象。
+// DB retrieves and returns the underlying raw database management object of the current DAO.
 func (dao *LarkIdentityDao) DB() gdb.DB {
 	return g.DB(dao.group)
 }
 
-// Table 返回当前 DAO 的表名。
+// Table returns the table name of the current DAO.
 func (dao *LarkIdentityDao) Table() string {
 	return dao.table
 }
 
-// Columns 返回当前 DAO 的所有列名。
+// Columns returns all column names of the current DAO.
 func (dao *LarkIdentityDao) Columns() LarkIdentityColumns {
 	return dao.columns
 }
 
-// Group 返回当前 DAO 的数据库配置组名。
+// Group returns the database configuration group name of the current DAO.
 func (dao *LarkIdentityDao) Group() string {
 	return dao.group
 }
 
-// Ctx 为当前 DAO 创建并返回一个 Model，并自动为当前操作设置上下文。
+// Ctx creates and returns a Model for the current DAO. It automatically sets the context for the current operation.
 func (dao *LarkIdentityDao) Ctx(ctx context.Context) *gdb.Model {
 	model := dao.DB().Model(dao.table)
 	for _, handler := range dao.handlers {
@@ -78,12 +78,12 @@ func (dao *LarkIdentityDao) Ctx(ctx context.Context) *gdb.Model {
 	return model.Safe().Ctx(ctx)
 }
 
-// Transaction 使用函数 f 封装事务逻辑。
-// 若函数 f 返回非空错误，则回滚事务并返回该错误。
-// 若函数 f 返回 nil，则提交事务并返回 nil。
+// Transaction wraps the transaction logic using function f.
+// It rolls back the transaction and returns the error if function f returns a non-nil error.
+// It commits the transaction and returns nil if function f returns nil.
 //
-// 注意：不要在函数 f 中提交或回滚事务，
-// 事务由本函数自动处理。
+// Note: Do not commit or roll back the transaction in function f,
+// as it is automatically handled by this function.
 func (dao *LarkIdentityDao) Transaction(ctx context.Context, f func(ctx context.Context, tx gdb.TX) error) (err error) {
 	return dao.Ctx(ctx).Transaction(ctx, f)
 }

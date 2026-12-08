@@ -37,11 +37,11 @@ ALTER TABLE plugin_linapro_employee_core_employee ADD COLUMN IF NOT EXISTS "on_b
 ALTER TABLE plugin_linapro_employee_core_employee ADD COLUMN IF NOT EXISTS "end_probation_date" DATE;
 ALTER TABLE plugin_linapro_employee_core_employee ADD COLUMN IF NOT EXISTS "leave_date" DATE;
 
-COMMENT ON TABLE plugin_linapro_employee_core_employee IS '租户内员工身份表，归 linapro-employee-core 管理；id 为内部 EmpID，业务数据引用此值；飞书身份映射见 lark_identity 表';
+COMMENT ON TABLE plugin_linapro_employee_core_employee IS '员工身份表（工号全局唯一，每行归属单一租户），归 linapro-employee-core 管理；id 为内部 EmpID，业务数据引用此值；飞书身份映射见 lark_identity 表';
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."id" IS '内部 EmpID：与身份提供方无关的代理主键，所有业务数据引用此值';
-COMMENT ON COLUMN plugin_linapro_employee_core_employee."tenant_id" IS '所属租户；同一自然人在两个租户中是两条记录';
+COMMENT ON COLUMN plugin_linapro_employee_core_employee."tenant_id" IS '所属租户；由 Moka 部门路径第一段（公司）映射得到，公司变化时迁移本行而非新建';
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."name" IS '员工姓名；Moka 为权威来源，登录时不覆盖';
-COMMENT ON COLUMN plugin_linapro_employee_core_employee."moka_employee_no" IS 'Moka HR 系统工号（如 GZ001198）；同租户内非空值唯一，是员工行存在的稳定锚点；未接入 Moka 时为空字符串';
+COMMENT ON COLUMN plugin_linapro_employee_core_employee."moka_employee_no" IS 'Moka HR 系统工号（如 GZ001198）；非空值在存活行中全局唯一，是员工行存在的稳定锚点；未接入 Moka 时为空字符串';
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."status" IS '在职状态：1=在职，0=离职；EmpAuth 每次请求查询此字段以实时拦截离职员工';
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."sys_user_id" IS '可选关联：该员工同时是后台管理员时回填对应 sys_user.id；否则为 0';
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."on_boarding_date" IS '入职日期（Moka on_boarding_date）；Moka 未提供时为 NULL，每轮同步快照覆盖';
@@ -51,10 +51,20 @@ COMMENT ON COLUMN plugin_linapro_employee_core_employee."created_at" IS '创建�
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."updated_at" IS '更新时间';
 COMMENT ON COLUMN plugin_linapro_employee_core_employee."deleted_at" IS '软删除时间；存活行为 NULL';
 
--- 去重主键：同租户内工号非空存活行唯一。
-CREATE UNIQUE INDEX IF NOT EXISTS uk_plugin_linapro_employee_core_emp_tenant_moka_no
-    ON plugin_linapro_employee_core_employee ("tenant_id", "moka_employee_no")
+-- 去重主键：工号非空存活行全局唯一（不含 tenant_id）。Moka 工号全公司唯一，
+-- 离职重新入职会换新工号，一个工号只对应一段任职；公司变化时由写入网关迁移原行
+-- 的租户，不在新租户另建行。早前按 (tenant_id, moka_employee_no) 建的索引先删除，
+-- 重复执行结果一致。注意：库中已存在同工号多行存活记录时，下面的唯一索引会创建失败，
+-- 须先清理重复数据。
+DROP INDEX IF EXISTS uk_plugin_linapro_employee_core_emp_tenant_moka_no;
+CREATE UNIQUE INDEX IF NOT EXISTS uk_plugin_linapro_employee_core_emp_moka_no
+    ON plugin_linapro_employee_core_employee ("moka_employee_no")
     WHERE "deleted_at" IS NULL AND "moka_employee_no" <> '';
+
+-- 租户索引：支撑按租户过滤的员工列表、ListActiveByTenant 等查询
+-- （原 (tenant_id, moka_employee_no) 唯一索引去掉后，按 tenant_id 过滤需要独立索引）。
+CREATE INDEX IF NOT EXISTS idx_plugin_linapro_employee_core_emp_tenant
+    ON plugin_linapro_employee_core_employee ("tenant_id", "status");
 
 -- 姓名索引：支撑 empcap.MapByNamesAnyTenant 按姓名集合跨租户批量查询
 -- （linapro-eval-360 评价关系按姓名录入、导入时一次 WhereIn 解析全部姓名并判定重名），

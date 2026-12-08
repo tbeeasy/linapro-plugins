@@ -1,5 +1,5 @@
 // =================================================================================
-// 代码由 GoFrame CLI 工具生成并维护。请勿编辑。
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
 // =================================================================================
 
 package do
@@ -10,7 +10,7 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 )
 
-// LarkIdentity 是表 plugin_linapro_employee_core_lark_identity 的 Go 结构体，用于 Where/Data 等 DAO 操作。
+// LarkIdentity is the golang structure of table plugin_linapro_employee_core_lark_identity for DAO operations like Where/Data.
 type LarkIdentity struct {
 	g.Meta     `orm:"table:plugin_linapro_employee_core_lark_identity, do:true"`
 	LarkAppId  any        // 飞书 App ID（cli_xxx）；标识该 open_id 所属的飞书企业

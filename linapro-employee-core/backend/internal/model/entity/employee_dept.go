@@ -1,5 +1,5 @@
 // =================================================================================
-// 代码由 GoFrame CLI 工具生成并维护。请勿编辑。
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
 // =================================================================================
 
 package entity
@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// EmployeeDept 是表 employee_dept 的 Go 结构体。
+// EmployeeDept is the golang structure for table employee_dept.
 type EmployeeDept struct {
 	Id               int64      `json:"id"               orm:"id"                 description:""`
 	TenantId         int        `json:"tenantId"         orm:"tenant_id"          description:""`

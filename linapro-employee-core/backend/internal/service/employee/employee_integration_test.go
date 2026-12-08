@@ -1,6 +1,6 @@
 // employee_integration_test.go 针对真实 PostgreSQL 数据库验证员工写入网关：
 //
-//   - UpsertEmployee 新增 + 按 (tenant_id, moka_employee_no) 去重
+//   - UpsertEmployee 新增 + 按工号（全局）去重 + 公司变化时迁移租户
 //   - UpsertEmployee 档案覆盖
 //   - 多部门 / 主部门映射与替换
 //   - GetByEmployeeNo 与 GetByName 查询
@@ -9,8 +9,8 @@
 //   - UpsertEmployee 恢复在职 / 不改离职状态
 //   - 空部门不清空既有部门；lark_identity 原子 upsert（含并发）
 //
-// 只有真实数据库才能证明 (tenant_id, moka_employee_no) 存活唯一索引的
-// 去重、部门替换、事务写入以及 lark_identity 主键 upsert。
+// 只有真实数据库才能证明存活工号唯一索引的去重、租户迁移、部门替换、事务写入
+// 以及 lark_identity 主键 upsert。
 //
 // 约定（见 linapro-extlogin-core 身份测试）：每个测试都配置本地 PostgreSQL
 // 数据库、确保表存在、用唯一租户 id 隔离自身并清理自己的行。
@@ -70,8 +70,9 @@ CREATE TABLE IF NOT EXISTS plugin_linapro_employee_core_employee (
     "updated_at"       TIMESTAMPTZ,
     "deleted_at"       TIMESTAMPTZ
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uk_plugin_linapro_employee_core_emp_tenant_moka_no
-    ON plugin_linapro_employee_core_employee ("tenant_id", "moka_employee_no")
+DROP INDEX IF EXISTS uk_plugin_linapro_employee_core_emp_tenant_moka_no;
+CREATE UNIQUE INDEX IF NOT EXISTS uk_plugin_linapro_employee_core_emp_moka_no
+    ON plugin_linapro_employee_core_employee ("moka_employee_no")
     WHERE "deleted_at" IS NULL AND "moka_employee_no" <> '';
 CREATE TABLE IF NOT EXISTS plugin_linapro_employee_core_employee_dept (
     "id"                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -154,19 +155,19 @@ func cleanupTenant(t *testing.T, ctx context.Context, tenantID int) {
 	t.Cleanup(purge)
 }
 
-// countLiveByEmployeeNo 返回 (tenant, employeeNo) 对应的存活员工行数。
-func countLiveByEmployeeNo(t *testing.T, ctx context.Context, tenantID int, employeeNo string) int {
+// countLiveByEmployeeNo 返回某工号跨全部租户的存活员工行数（工号全局唯一，预期 0 或 1）。
+func countLiveByEmployeeNo(t *testing.T, ctx context.Context, employeeNo string) int {
 	t.Helper()
-	n, err := dao.Employee.Ctx(ctx).Where(do.Employee{TenantId: tenantID, MokaEmployeeNo: employeeNo}).Count()
+	n, err := dao.Employee.Ctx(ctx).Where(do.Employee{MokaEmployeeNo: employeeNo}).Count()
 	if err != nil {
 		t.Fatalf("count employees by employee_no: %v", err)
 	}
 	return n
 }
 
-// TestUpsertDedupsByEmployeeNo 验证去重不变式：对相同 (tenant_id, employee_no)
-// 的两次 UpsertEmployee 调用产生恰好一行存活记录，且第二次调用返回相同的
-// EmpID 并覆盖档案 —— 从而验证存活 (tenant_id, moka_employee_no) 唯一索引。
+// TestUpsertDedupsByEmployeeNo 验证去重不变式：对相同工号的两次 UpsertEmployee 调用
+// 产生恰好一行存活记录，且第二次调用返回相同的 EmpID 并覆盖档案 —— 从而验证
+// 存活 moka_employee_no 全局唯一索引。两次调用使用同一租户。
 func TestUpsertDedupsByEmployeeNo(t *testing.T) {
 	ctx := context.Background()
 	configureEmployeeTestDB(t, ctx)
@@ -190,7 +191,7 @@ func TestUpsertDedupsByEmployeeNo(t *testing.T) {
 	if id2 != id1 {
 		t.Fatalf("second upsert must reuse EmpID %d, got %d", id1, id2)
 	}
-	if n := countLiveByEmployeeNo(t, ctx, tenant, empNo); n != 1 {
+	if n := countLiveByEmployeeNo(t, ctx, empNo); n != 1 {
 		t.Fatalf("expected exactly one live row (unique index on employee_no), got %d", n)
 	}
 
@@ -707,6 +708,68 @@ func TestMapByNamesAnyTenant(t *testing.T) {
 	empty, err := svc.MapByNamesAnyTenant(ctx, nil)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("empty input want empty map, got %+v err=%v", empty, err)
+	}
+}
+
+// TestUpsertMigratesTenantOnCompanyChange 验证公司变化（Moka 部门路径第一段映射到
+// 另一个租户）时，写入网关把原员工行及其部门归属行迁移到新租户：仍只有一行、
+// EmpID 不变、新租户下可查、旧租户下查不到。这是「工号全局唯一 + 归属单一租户」
+// 的核心不变式（FB-33）。
+func TestUpsertMigratesTenantOnCompanyChange(t *testing.T) {
+	ctx := context.Background()
+	configureEmployeeTestDB(t, ctx)
+	tenantA, tenantB := nextTenant(), nextTenant()
+	cleanupTenant(t, ctx, tenantA)
+	cleanupTenant(t, ctx, tenantB)
+	empNo := uniqueEmployeeNo("migrate", tenantA)
+	svc := New()
+
+	id, err := svc.UpsertEmployee(ctx, tenantA, empcap.Profile{
+		Name:        "Mover",
+		EmployeeNo:  empNo,
+		Departments: []empcap.Department{{LarkDepartmentID: "d_migrate", IsPrimary: true}},
+	})
+	if err != nil {
+		t.Fatalf("seed in tenant A: %v", err)
+	}
+
+	// 同一工号以租户 B 写入：应迁移原行而不是新建。
+	migratedID, err := svc.UpsertEmployee(ctx, tenantB, empcap.Profile{Name: "Mover", EmployeeNo: empNo})
+	if err != nil {
+		t.Fatalf("upsert in tenant B: %v", err)
+	}
+	if migratedID != id {
+		t.Fatalf("migration must keep EmpID %d, got %d", id, migratedID)
+	}
+	if n := countLiveByEmployeeNo(t, ctx, empNo); n != 1 {
+		t.Fatalf("expected exactly one live row across tenants, got %d", n)
+	}
+
+	got, err := svc.GetByID(ctx, id)
+	if err != nil {
+		t.Fatalf("get migrated: %v", err)
+	}
+	if got.TenantID != tenantB {
+		t.Fatalf("want tenant %d after migration, got %d", tenantB, got.TenantID)
+	}
+	if _, err = svc.GetByEmployeeNo(ctx, tenantA, empNo); !errors.Is(err, empcap.ErrEmployeeNotFound) {
+		t.Fatalf("old tenant must no longer resolve the employee, got err %v", err)
+	}
+	if _, err = svc.GetByEmployeeNo(ctx, tenantB, empNo); err != nil {
+		t.Fatalf("new tenant must resolve the employee: %v", err)
+	}
+
+	// 部门归属行的冗余 tenant_id 必须随迁，否则按租户过滤部门会漏掉。
+	deptInB, err := dao.EmployeeDept.Ctx(ctx).Where(do.EmployeeDept{EmpId: id, TenantId: tenantB}).Count()
+	if err != nil {
+		t.Fatalf("count dept rows in tenant B: %v", err)
+	}
+	deptInA, err := dao.EmployeeDept.Ctx(ctx).Where(do.EmployeeDept{EmpId: id, TenantId: tenantA}).Count()
+	if err != nil {
+		t.Fatalf("count dept rows in tenant A: %v", err)
+	}
+	if deptInB != 1 || deptInA != 0 {
+		t.Fatalf("want dept row migrated to tenant %d (B=%d A=%d)", tenantB, deptInB, deptInA)
 	}
 }
 

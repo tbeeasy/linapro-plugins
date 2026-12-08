@@ -4,7 +4,7 @@
 
 ## 它拥有什么
 
-- **员工表**：内部`EmpID`代理主键，按租户隔离，存活行上`(tenant_id, moka_employee_no)`唯一，`status`支持实时离职。员工是否存在以 Moka HCM 为准。
+- **员工表**：内部`EmpID`代理主键，存活行上`moka_employee_no`全局唯一，每条记录归属唯一租户（`tenant_id`），公司变化时迁移原行而非新建；`status`支持实时离职。员工是否存在以 Moka HCM 为准。
 - **飞书身份映射（`lark_identity`）**：`(lark_app_id, lark_open_id) → emp_id`，附`lark_user_id`与`id_source`（`own`/`assoc`）。同一人横跨多个飞书企业时每个身份一行，均指向同一`emp_id`。只有`own`行可用于登录。
 - **部门归属**：保留表与读模型，但目前不写入数据，预留给将来的部门数据来源。
 - **写入网关**：`UpsertEmployee`、`MarkDeparted`、`UpsertLarkIdentity`。员工表与身份映射表的所有写入都经此网关。

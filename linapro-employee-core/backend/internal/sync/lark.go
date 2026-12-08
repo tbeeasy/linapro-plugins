@@ -1,6 +1,6 @@
 // lark.go 实现按应用的飞书通讯录回填：针对每个配置的飞书企业，
-// 枚举该应用本租户（own）与关联组织（assoc）的通讯录，按归一化姓名把
-// 用户 JOIN 到员工，并对每个 open_id 各 upsert 一行 (lark_app_id, open_id) → emp_id
+// 枚举该应用本租户（own）与关联组织（assoc）的通讯录，按飞书通讯录的工号
+// （employee_no 扩展字段）精确匹配员工（无姓名兜底），并对每个 open_id 各 upsert 一行 (lark_app_id, open_id) → emp_id
 // 映射（own/assoc 分别落 id_source）。同一人的跨应用/跨通道重复是预期的，
 // 会为每个 open_id 生成一行 lark_identity，全部指向同一 emp_id。
 

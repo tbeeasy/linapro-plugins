@@ -1,5 +1,5 @@
 // =================================================================================
-// 代码由 GoFrame CLI 工具生成并维护。请勿编辑。
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
 // =================================================================================
 
 package do
@@ -10,7 +10,7 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 )
 
-// EmployeeDept 是表 plugin_linapro_employee_core_employee_dept 的 Go 结构体，用于 Where/Data 等 DAO 操作。
+// EmployeeDept is the golang structure of table plugin_linapro_employee_core_employee_dept for DAO operations like Where/Data.
 type EmployeeDept struct {
 	g.Meta           `orm:"table:plugin_linapro_employee_core_employee_dept, do:true"`
 	Id               any        //

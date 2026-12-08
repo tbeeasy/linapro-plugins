@@ -22,8 +22,16 @@ import (
 )
 
 // UpsertEmployee 是 Moka 同步的权威档案覆盖路径。
-// 它按 (tenantID, profile.EmployeeNo) 查找；找到则覆盖档案，否则新建行。
-// profile.EmployeeNo 必须非空（同步是唯一写入方）。档案更新与部门替换
+//
+// 工号全局唯一（离职重新入职会换新工号，一个工号只对应一段任职），因此按
+// profile.EmployeeNo 跨租户查找存活行；tenantID 是该员工本轮应归属的租户：
+//   - 查不到：在 tenantID 下新建；
+//   - 查到且租户相同：覆盖档案；
+//   - 查到但租户不同（Moka 公司变化）：同一事务内把员工行与其部门归属行的
+//     tenant_id 迁移为 tenantID 后覆盖档案，EmpID 不变，并记一条迁移日志。
+//
+// 迁移只动员工行与部门归属行；考勤、360 等引用 EmpID 的业务数据不随迁。
+// profile.EmployeeNo 必须非空（同步是唯一写入方）。档案更新、租户迁移与部门替换
 // 在同一事务中执行。
 //
 // 在职状态：profile.Departed=false 时把已存在的员工恢复为在职（覆盖重新入职、
@@ -33,13 +41,15 @@ func (s *Service) UpsertEmployee(ctx context.Context, tenantID int, profile empc
 	if profile.EmployeeNo == "" {
 		return 0, empcap.ErrEmployeeNotFound
 	}
-	existing, err := s.findLiveByEmployeeNo(ctx, tenantID, profile.EmployeeNo)
+	existing, err := s.findLiveByEmployeeNoAnyTenant(ctx, profile.EmployeeNo)
 	if err != nil {
 		return 0, err
 	}
 	if existing == nil {
 		return s.create(ctx, tenantID, profile)
 	}
+	// migrating 表示 Moka 公司已变化，本次需要把员工迁到新租户。
+	migrating := existing.TenantId != tenantID
 	if err = dao.Employee.Transaction(ctx, func(ctx context.Context, _ gdb.TX) error {
 		cols := dao.Employee.Columns()
 		// 覆盖 Name：Moka 是姓名的权威来源，姓名可能变更（纠正录入错误、
@@ -57,15 +67,31 @@ func (s *Service) UpsertEmployee(ctx context.Context, tenantID int, profile empc
 		if !profile.Departed {
 			updateData[cols.Status] = empcap.StatusActive
 		}
+		if migrating {
+			updateData[cols.TenantId] = tenantID
+		}
 		if _, uerr := dao.Employee.Ctx(ctx).
 			Where(do.Employee{Id: existing.Id}).
 			Data(updateData).
 			Update(); uerr != nil {
 			return uerr
 		}
+		// 部门归属行带冗余 tenant_id，必须随员工一起迁移，否则按租户过滤部门时会漏掉。
+		if migrating {
+			if _, uerr := dao.EmployeeDept.Ctx(ctx).
+				Where(do.EmployeeDept{EmpId: existing.Id}).
+				Data(do.EmployeeDept{TenantId: tenantID}).
+				Update(); uerr != nil {
+				return uerr
+			}
+		}
 		return s.replaceDepts(ctx, tenantID, existing.Id, profile.Departments)
 	}); err != nil {
 		return 0, err
+	}
+	if migrating {
+		logger.Infof(ctx, "员工写入网关: 工号=%s empID=%d 所属租户变化，已从租户 %d 迁移到租户 %d",
+			profile.EmployeeNo, existing.Id, existing.TenantId, tenantID)
 	}
 	return existing.Id, nil
 }

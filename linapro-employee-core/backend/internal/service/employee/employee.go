@@ -1,6 +1,6 @@
 // Package employee 实现核心的员工写入网关与读取查询。
 // 它是员工表和 lark_identity 映射表的唯一写入方，强制 EmpID 分配、
-// (tenant_id, moka_employee_no) 去重键以及在职状态机（empcap.Service）。
+// 全局 moka_employee_no 去重键（公司变化时迁移租户）以及在职状态机（empcap.Service）。
 //
 // 文件组织：本文件只保留组件契约（组件说明、Service 结构体、编译期断言与构造函数），
 // 具体实现按职责拆分在同包文件中——employee_write.go 写入网关、employee_query.go

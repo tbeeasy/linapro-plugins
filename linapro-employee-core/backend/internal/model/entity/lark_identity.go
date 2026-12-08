@@ -1,5 +1,5 @@
 // =================================================================================
-// 代码由 GoFrame CLI 工具生成并维护。请勿编辑。
+// Code generated and maintained by GoFrame CLI tool. DO NOT EDIT.
 // =================================================================================
 
 package entity
@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// LarkIdentity 是表 lark_identity 的 Go 结构体。
+// LarkIdentity is the golang structure for table lark_identity.
 type LarkIdentity struct {
 	LarkAppId  string     `json:"larkAppId"  orm:"lark_app_id"  description:"飞书 App ID（cli_xxx）；标识该 open_id 所属的飞书企业"`
 	LarkOpenId string     `json:"larkOpenId" orm:"lark_open_id" description:"飞书应用内 open_id；同一 lark_app_id 下唯一"`

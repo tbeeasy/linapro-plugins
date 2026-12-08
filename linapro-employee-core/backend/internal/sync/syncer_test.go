@@ -78,7 +78,7 @@ type userIDKey struct {
 // 读方法一律返回行副本，避免调用方在锁外读到正在被并发改写的字段。
 type fakeEmpSvc struct {
 	mu          sync.Mutex
-	rows        map[string]*empcap.Employee // 以 noKey(tenant, empNo) 为键
+	rows        map[string]*empcap.Employee // 以工号为键（工号全局唯一，与真实实现一致）
 	identities  map[identityKey]identityRow // lark_identity 行（按 open_id 键）
 	userIDToEmp map[userIDKey]int64         // lark_identity 的 user_id 反查（仅 own）
 	nextID      int64
@@ -102,28 +102,13 @@ func newFakeEmpSvc() *fakeEmpSvc {
 	}
 }
 
-func noKey(tenantID int, empNo string) string { return "no:" + istr(tenantID) + ":" + empNo }
-
-func istr(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	s := ""
-	for n > 0 {
-		s = string(rune('0'+n%10)) + s
-		n /= 10
-	}
-	return s
-}
-
 func (s *fakeEmpSvc) UpsertEmployee(_ context.Context, tenantID int, p empcap.Profile) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p.EmployeeNo == "" {
 		return 0, errors.New("fakeEmpSvc: EmployeeNo required")
 	}
-	k := noKey(tenantID, p.EmployeeNo)
-	if e, ok := s.rows[k]; ok {
+	if e, ok := s.rows[p.EmployeeNo]; ok {
 		e.Name = p.Name
 		// 与真实实现一致：三个任职日期按本轮快照覆盖（空值即清空）。
 		e.OnBoardingDate = p.OnBoardingDate
@@ -133,6 +118,8 @@ func (s *fakeEmpSvc) UpsertEmployee(_ context.Context, tenantID int, p empcap.Pr
 		if !p.Departed {
 			e.Status = empcap.StatusActive
 		}
+		// 与真实实现一致：公司变化时迁移原行的租户，而不是在新租户另建一行。
+		e.TenantID = tenantID
 		return e.EmpID, nil
 	}
 	s.nextID++
@@ -150,7 +137,7 @@ func (s *fakeEmpSvc) UpsertEmployee(_ context.Context, tenantID int, p empcap.Pr
 		EndProbationDate: p.EndProbationDate,
 		LeaveDate:        p.LeaveDate,
 	}
-	s.rows[k] = e
+	s.rows[p.EmployeeNo] = e
 	return s.nextID, nil
 }
 
@@ -200,8 +187,9 @@ func (s *fakeEmpSvc) GetByEmployeeNo(_ context.Context, tenantID int, empNo stri
 }
 
 // getByEmployeeNo 是无锁的内部实现，供已持锁的方法复用。
+// 工号全局唯一，故先按工号取行，再校验其所属租户与入参一致。
 func (s *fakeEmpSvc) getByEmployeeNo(tenantID int, empNo string) (*empcap.Employee, error) {
-	if e, ok := s.rows[noKey(tenantID, empNo)]; ok {
+	if e, ok := s.rows[empNo]; ok && e.TenantID == tenantID {
 		return cloneEmp(e), nil
 	}
 	return nil, empcap.ErrEmployeeNotFound
@@ -216,10 +204,8 @@ func (s *fakeEmpSvc) GetByEmployeeNoAnyTenant(_ context.Context, empNo string) (
 
 // findAnyTenant 是跨租户按工号查找的内部实现，供单条与批量 fake 共用（不计数、无锁）。
 func (s *fakeEmpSvc) findAnyTenant(empNo string) (*empcap.Employee, error) {
-	for _, e := range s.rows {
-		if e.EmployeeNo == empNo {
-			return cloneEmp(e), nil
-		}
+	if e, ok := s.rows[empNo]; ok {
+		return cloneEmp(e), nil
 	}
 	return nil, empcap.ErrEmployeeNotFound
 }
@@ -776,5 +762,52 @@ func TestRunFullSync_EmployeeNoNoCrossTenantConflict(t *testing.T) {
 	idSZ, err := svc.ResolveEmpIDByLarkIdentity(ctx, "cli_f", "ou_wang_sz")
 	if err != nil || idSZ != empSZ.EmpID {
 		t.Fatalf("want ou_wang_sz->%d, got %d err %v", empSZ.EmpID, idSZ, err)
+	}
+}
+
+// TestRunFullSync_MigratesTenantOnCompanyChange 验证 Moka 公司变化（部门路径第一段
+// 映射到另一个租户）时，员工不会被重复创建，而是原行迁移租户、EmpID 不变。
+// 复现线上问题：同一工号在「特殊人员」与「广州星嘉」各落一行（FB-33）。
+func TestRunFullSync_MigratesTenantOnCompanyChange(t *testing.T) {
+	ctx := context.Background()
+	svc := newFakeEmpSvc()
+	companyMap := map[string]int{"广州星嘉": 1, "特殊人员": 2}
+
+	first := &fakeMokaFetcher{employees: []MokaEmployee{
+		{EmployeeNo: "GW000017", Realname: "余瑞云", Department: "广州星嘉/公共部门", Status: MokaStatusActive},
+	}}
+	if _, err := NewSyncer(svc, first, nil, true).RunFullSync(ctx, companyMap); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	before, err := svc.GetByEmployeeNoAnyTenant(ctx, "GW000017")
+	if err != nil {
+		t.Fatalf("after first sync: %v", err)
+	}
+	if before.TenantID != 1 {
+		t.Fatalf("want tenant 1 after first sync, got %d", before.TenantID)
+	}
+
+	second := &fakeMokaFetcher{employees: []MokaEmployee{
+		{EmployeeNo: "GW000017", Realname: "余瑞云", Department: "特殊人员/公共部门", Status: MokaStatusActive},
+	}}
+	if _, err = NewSyncer(svc, second, nil, true).RunFullSync(ctx, companyMap); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+
+	svc.mu.Lock()
+	rowCount := len(svc.rows)
+	svc.mu.Unlock()
+	if rowCount != 1 {
+		t.Fatalf("want exactly one employee row after company change, got %d", rowCount)
+	}
+	after, err := svc.GetByEmployeeNoAnyTenant(ctx, "GW000017")
+	if err != nil {
+		t.Fatalf("after second sync: %v", err)
+	}
+	if after.EmpID != before.EmpID {
+		t.Fatalf("want EmpID %d kept, got %d", before.EmpID, after.EmpID)
+	}
+	if after.TenantID != 2 {
+		t.Fatalf("want tenant migrated to 2, got %d", after.TenantID)
 	}
 }

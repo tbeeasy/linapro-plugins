@@ -67,7 +67,7 @@ type Employee struct {
 func (e *Employee) Active() bool { return e != nil && e.Status == StatusActive }
 
 // Profile 是由 Moka 同步路径写入的权威员工数据。
-// EmployeeNo 驱动 (tenant_id, moka_employee_no) 去重键。
+// EmployeeNo 驱动全局 moka_employee_no 去重键（工号全公司唯一）。
 type Profile struct {
 	Name       string
 	EmployeeNo string // Moka HR 员工工号；驱动同步路径的去重键
@@ -94,7 +94,10 @@ type Profile struct {
 // open_id 去重以及状态状态机。
 type Service interface {
 	// UpsertEmployee 是 Moka 同步使用的权威档案覆盖路径。
-	// 它以 (tenantID, profile.EmployeeNo) 为键创建或更新行，始终写入 profile。
+	// 工号全局唯一（离职重新入职会换新工号），因此按 profile.EmployeeNo 跨租户查找
+	// 存活行；tenantID 是该员工本轮应归属的租户：查不到则在 tenantID 下新建，
+	// 租户相同则覆盖档案，租户不同（Moka 公司变化）则在同一事务内把员工行及其部门
+	// 归属行迁移到 tenantID 后覆盖档案，EmpID 不变。始终写入 profile。
 	// profile.EmployeeNo 必须非空；同步是员工行的唯一写入方。
 	// profile.Departed=false 时会把已离职的员工恢复为在职；为 true 时不改动已存在
 	// 员工的状态（置离职由 MarkDeparted 负责），新建行直接落离职。
@@ -117,8 +120,8 @@ type Service interface {
 
 	// MapByEmployeeNos 是按工号集合的批量只读查询：一次查询返回「工号 → 员工」映射，
 	// 供消费方把一批工号一次性解析为员工（姓名/工号/EmpID/在职状态），避免在循环内逐条
-	// 调 GetByEmployeeNo 造成 N+1。仅在传入的 tenantID 范围内匹配（工号在租户内唯一，
-	// 与 GetByEmployeeNo 的 (tenantID, employeeNo) 语义一致）。空集合直接返回空 map；
+	// 调 GetByEmployeeNo 造成 N+1。仅返回归属传入 tenantID 的员工（工号全局唯一，
+	// 这里额外限定租户，与 GetByEmployeeNo 的 (tenantID, employeeNo) 语义一致）。空集合直接返回空 map；
 	// 未命中的工号不入 map（调用方据此判缺失）。不排除离职员工——在职判定由消费方按
 	// Status 自行决定（与 GetByEmployeeNo 行为对齐：后者返回行后由调用方判 Active()）。
 	MapByEmployeeNos(ctx context.Context, tenantID int, employeeNos []string) (map[string]*Employee, error)
@@ -146,7 +149,7 @@ type Service interface {
 	// MapByNamesAnyTenant 按姓名集合跨租户批量查询：一次查询返回「姓名 → 同名全部员工」映射，
 	// 每个姓名下的员工按 EmpID 升序。姓名按原值精确匹配（不做大小写或空白归一，归一由消费方
 	// 在传入前完成）。供消费方按姓名录入员工时一次性解析并自行判定重名，避免逐条查询的 N+1。
-	// 同一自然人在多个租户各有一行（工号相同）时会全部返回，由消费方按工号去重。
+	// 同名的不同员工（含重新入职换工号的同一自然人）会全部返回，由消费方按工号与在职状态判定。
 	// 空集合直接返回空 map；未命中的姓名不入 map；不排除离职员工——在职判定由消费方按 Status 决定。
 	MapByNamesAnyTenant(ctx context.Context, names []string) (map[string][]*Employee, error)
 
