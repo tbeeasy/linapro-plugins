@@ -87,10 +87,9 @@ const (
 
 	// —— 报表同步（需求3）——
 	keyRecruitReportIDs = "plugin.linapro-recruit-pipeline.recruit_report_ids" // 招聘报表 ID 列表（JSON int64 数组），空则跳过评分列，基础字段照常回写
-	// report_*_lookback_days 是人才台账报表名单的申请时间回溯天数（正整数），按归档状态分两个键。
+	// report_archived_lookback_days 是人才台账报表名单中已归档申请的申请时间回溯天数（正整数）；未归档申请全量拉取，不设窗口。
 	// 日常保持默认；需要补历史数据时临时调大（如补到某月 1 日），补完改回，下一轮即生效、无需重启。
-	keyReportUnarchivedLookbackDays = "plugin.linapro-recruit-pipeline.report_unarchived_lookback_days" // 面试阶段未归档申请回溯天数，默认 defaultReportUnarchivedLookback
-	keyReportArchivedLookbackDays   = "plugin.linapro-recruit-pipeline.report_archived_lookback_days"   // 面试阶段已归档申请回溯天数，默认 defaultReportArchivedLookback
+	keyReportArchivedLookbackDays = "plugin.linapro-recruit-pipeline.report_archived_lookback_days" // 面试阶段已归档申请回溯天数，默认 defaultReportArchivedLookback
 
 	// 简历归属人工号直接取 EhrApplications 的 basicInfo.owner.employeeId（需求1.4 修订：
 	// 原先走 owner 报表 + HR 邮箱映射的三段链，现已废弃，不再有 owner_report_id /
@@ -152,15 +151,10 @@ const (
 	defaultAIVerdictField = "AI评估结论" // AI 判定结论默认列名
 )
 
-// 需求3 人才台账报表基础字段名单的申请时间回溯窗口默认值，可经 sys_config
-// report_unarchived_lookback_days / report_archived_lookback_days 按天覆盖。
-const (
-	// defaultReportUnarchivedLookback 是未归档申请（仅面试阶段）的默认申请时间回溯窗口。
-	defaultReportUnarchivedLookback = 7 * 24 * time.Hour
-	// defaultReportArchivedLookback 是已归档申请（仅面试阶段）的默认申请时间回溯窗口，只用于补写刚归档、
-	// 尚未写入本表的尾部申请；超出窗口且从未写入的归档申请不会被补写（见 design D3）。
-	defaultReportArchivedLookback = 2 * 24 * time.Hour
-)
+// defaultReportArchivedLookback 是需求3 人才台账报表名单中已归档申请（仅面试阶段）的默认申请时间回溯窗口，
+// 可经 sys_config report_archived_lookback_days 按天覆盖。只用于补写刚归档、尚未写入本表的尾部申请；
+// 超出窗口且从未写入的归档申请不会被补写（见 design D3）。
+const defaultReportArchivedLookback = 2 * 24 * time.Hour
 
 // defaultAIVerdictExcluded 列出命中后直接出队、不推进面试的 AI 判定值。
 // 不在此列表中的非空判定均视为"通过"，触发推进 MoveApplicationStage。
@@ -203,12 +197,23 @@ const (
 	FieldKeyInterviewer      = "interviewer"        // 面试官工号（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId→open_id）
 	FieldKeyVideoURL         = "video_url"          // 视频面试链接（intervieweeVideoUrl）
 	FieldKeyAttendResult     = "attend_result"      // 是否应约（status=已取消 即未应约，含应约后未到场）
+	// 需求2 面试状态表的组织归属列（FB-9）：值取自人才台账报表同名列，按面试前最近一次推荐匹配（见 design D12）。
+	// 两张表列名一致，读报表与写面试表共用同一列名。
+	FieldKeyStudio       = "studio"        // 工作室
+	FieldKeyProjectGroup = "project_group" // 项目组
+	FieldKeyDepartment   = "department"    // 具体部门
 )
 
 // 需求3 人才台账报表列映射固定的 Moka 报表源列标题键。
 // report_field_mapping 的 key 是 Moka 报表 headers 的 title（源列名），value 是飞书目标列名。
-// 「申请」列的 value（默认 applicationId）作为人才台账报表唯一键列，由报表同步任务单独处理。
-const ReportSourceApplicationTitle = "申请" // Moka 报表 applicationId 列的固定标题（唯一键源列）
+// 「申请」「推荐时间」两列的 value（默认 applicationId、recommendedTime）与「用人部门回复时间」
+// 对应的 report_api_field_mapping 通过日期列组成人才台账报表的三段组合键，由报表同步任务单独处理，
+// 不作为评分列。
+const (
+	ReportSourceApplicationTitle     = "申请"       // Moka 报表 applicationId 列的固定标题（组合键源列之一）
+	ReportSourceRecommendedTimeTitle = "推荐时间"     // Moka 报表推荐时间列的固定标题（组合键源列之一，值为北京时间 yyyy-MM-dd HH:mm:ss）
+	ReportSourceReplyTimeTitle       = "用人部门回复时间" // Moka 报表部门回复时间列的固定标题（组合键第三段源列，值同为北京时间 yyyy-MM-dd HH:mm:ss）
+)
 
 // report_api_field_mapping 的逻辑字段键常量（需求3 人才台账报表基础字段）。
 // 与 field_mapping 的 FieldKey* 相互独立：两张表目标列不同，运营可分别改名。
@@ -218,7 +223,8 @@ const (
 	ReportFieldKeyJobTitle       = "report_field_job_title"       // 岗位名称，取 jobInfo.title
 	ReportFieldKeyAcademicDegree = "report_field_academic_degree" // 学历，取 basicInfo.academicDegree 中文原值，不做编码转换
 	ReportFieldKeyExperience     = "report_field_experience"      // 从业年限，取 basicInfo.experience（0 也写）
-	ReportFieldKeyContact        = "report_field_contact"         // 联系方式，按「电话 / 邮箱」拼接
+	ReportFieldKeyContact        = "report_field_contact"         // 联系方式，只写 basicInfo.phone
+	ReportFieldKeyEmail          = "report_field_email"           // 个人邮箱，只写 basicInfo.email（与联系方式分列）
 	ReportFieldKeySource         = "report_field_source"          // 简历来源，取 basicInfo.sourceName
 	ReportFieldKeyRecruitHR      = "report_field_recruit_hr"      // 招聘HR 人员列，取 basicInfo.owner.employeeId → open_id
 	ReportFieldKeyPassDate       = "report_field_pass_date"       // 通过日期列，取最早 accept 的 handleTime，只补空
@@ -248,24 +254,28 @@ var defaultFieldMapping = map[string]string{
 	FieldKeyInterviewer:      "面试官",           // 需求2：面试官人员列（interviewInfo[].interviewerFeedbacks[].interviewer.employeeId 工号→open_id）
 	FieldKeyVideoURL:         "视频面试链接",        // 需求2：视频面试链接（intervieweeVideoUrl）
 	FieldKeyAttendResult:     "是否应约",          // 需求2：是否应约（status=已取消 即未应约，含应约后未到场）
+	FieldKeyStudio:           "工作室",           // 需求2：工作室，取自人才台账报表同名列（FB-9）
+	FieldKeyProjectGroup:     "项目组",           // 需求2：项目组，取自人才台账报表同名列（FB-9）
+	FieldKeyDepartment:       "具体部门",          // 需求2：具体部门，取自人才台账报表同名列（FB-9）
 }
 
 // defaultReportFieldMapping 是需求3 人才台账报表回写的默认列映射，独立于 defaultFieldMapping（需求1/2 共用）。
 // key 为 Moka 报表 headers 的 title（源列名），value 为飞书人才台账报表的目标列名；
 // 报表同步任务按 key 定位 Moka 列 dataIndex、按 value 回写飞书列，修正「两侧列名相同」的错误假设。
-// 「申请」映射到的飞书列（applicationId）作为唯一键列由报表同步任务单独处理。
+// 「申请」「推荐时间」映射到的飞书列（applicationId、recommendedTime）组成组合键列，由报表同步任务单独处理。
 // 运营人员可通过 report_field_mapping sys_config 键覆盖（免部署改列名）。
 // 「匹配度等级-初/中/高」是三个不同报表数据源的匹配度列，因各表字段名无法统一而分别命名，
 // 但在飞书人才台账报表中都回写到同一列「匹配度等级」（多源列→单目标列合并）。同一候选人在多个
-// 报表命中时，按 applicationId 归并、后出现的报表覆盖先出现的值（见 collectReportScores）。
+// 报表命中时，按「申请 + 推荐时间」组合键归并、后出现的报表覆盖先出现的值（见 collectReportScores）。
 // 本映射只负责评分列：姓名由 defaultReportAPIFieldMapping 从 EhrApplications 写入，
 // 此处不再配置「候选人 → 姓名」，避免两路写同一列互相覆盖。
 var defaultReportFieldMapping = map[string]string{
-	ReportSourceApplicationTitle: "applicationId", // Moka「申请」列 → 飞书 applicationId（唯一键）
-	"最终总分":                       "人才画像评分",        // Moka「最终总分」列 → 飞书「人才画像评分」列
-	"匹配度等级-初":                    "匹配度等级",         // Moka 数据源1「匹配度等级-初」列 → 飞书「匹配度等级」列
-	"匹配度等级-中":                    "匹配度等级",         // Moka 数据源2「匹配度等级-中」列 → 飞书「匹配度等级」列
-	"匹配度等级-高":                    "匹配度等级",         // Moka 数据源3「匹配度等级-高」列 → 飞书「匹配度等级」列
+	ReportSourceApplicationTitle:     "applicationId",   // Moka「申请」列 → 飞书 applicationId（组合键）
+	ReportSourceRecommendedTimeTitle: "recommendedTime", // Moka「推荐时间」列 → 飞书 recommendedTime 数字列（组合键）
+	"最终总分":                           "人才画像评分",          // Moka「最终总分」列 → 飞书「人才画像评分」列
+	"匹配度等级-初":                        "匹配度等级",           // Moka 数据源1「匹配度等级-初」列 → 飞书「匹配度等级」列
+	"匹配度等级-中":                        "匹配度等级",           // Moka 数据源2「匹配度等级-中」列 → 飞书「匹配度等级」列
+	"匹配度等级-高":                        "匹配度等级",           // Moka 数据源3「匹配度等级-高」列 → 飞书「匹配度等级」列
 }
 
 // defaultReportAPIFieldMapping 是需求3 人才台账报表基础字段的默认列映射（逻辑字段键 → 飞书列名），
@@ -276,7 +286,8 @@ var defaultReportAPIFieldMapping = map[string]string{
 	ReportFieldKeyJobTitle:       "岗位名称",
 	ReportFieldKeyAcademicDegree: "学历",
 	ReportFieldKeyExperience:     "从业年限",
-	ReportFieldKeyContact:        "联系方式",
+	ReportFieldKeyContact:        "联系方式", // 飞书文本列，只写手机号
+	ReportFieldKeyEmail:          "个人邮箱", // 飞书文本列，只写邮箱，与联系方式分列存放
 	ReportFieldKeySource:         "简历来源",
 	ReportFieldKeyRecruitHR:      "招聘HR", // 飞书人员列（TypeUser），经 Persons 旁路写入
 	ReportFieldKeyPassDate:       "通过日期", // 飞书日期列（TypeDateTime），写入毫秒
@@ -310,9 +321,8 @@ type Config struct {
 	// 报表评分列来源：为空时跳过评分列，基础字段照常回写。
 	RecruitReportIDs []int64 // Moka 招聘报表 ID 列表，报表评分列的数据源；为空则跳过评分列，基础字段照常回写
 
-	// 人才台账报表名单的申请时间回溯窗口（需求3），按归档状态区分；sys_config 按天配置。
-	ReportUnarchivedLookback time.Duration // 面试阶段未归档申请回溯窗口，默认 7 天
-	ReportArchivedLookback   time.Duration // 面试阶段已归档申请回溯窗口，默认 2 天
+	// 人才台账报表名单的申请时间回溯窗口（需求3），只作用于已归档申请；未归档申请全量拉取。sys_config 按天配置。
+	ReportArchivedLookback time.Duration // 面试阶段已归档申请回溯窗口，默认 2 天
 
 	// AI 判定任务：从 analyzing_at 起等待多少分钟后再读取 ai_verdict。
 	AIWaitMinutes int // AI 分析等待时长（分钟）：从 analyzing_at 起等待多久后再读取 ai_verdict
@@ -452,7 +462,6 @@ func Load(ctx context.Context, services capability.Services) (*Config, error) {
 		CandidatePollIntervalMinutes: candidatePollInterval,
 		InterviewSyncIntervalMinutes: interviewSyncInterval,
 		ReportSyncIntervalMinutes:    reportSyncInterval,
-		ReportUnarchivedLookback:     defaultReportUnarchivedLookback,
 		ReportArchivedLookback:       defaultReportArchivedLookback,
 		FieldMapping:                 maps.Clone(defaultFieldMapping),
 		ReportFieldMapping:           maps.Clone(defaultReportFieldMapping),
@@ -503,9 +512,6 @@ func loadSysConfig(ctx context.Context, hc hostconfigcap.Service, cfg *Config) {
 		if err := json.Unmarshal([]byte(raw), &ids); err == nil && len(ids) > 0 {
 			cfg.RecruitReportIDs = ids
 		}
-	}
-	if v, ok := sysConfigPositiveInt64(ctx, sc, keyReportUnarchivedLookbackDays); ok {
-		cfg.ReportUnarchivedLookback = time.Duration(v) * 24 * time.Hour
 	}
 	if v, ok := sysConfigPositiveInt64(ctx, sc, keyReportArchivedLookbackDays); ok {
 		cfg.ReportArchivedLookback = time.Duration(v) * 24 * time.Hour

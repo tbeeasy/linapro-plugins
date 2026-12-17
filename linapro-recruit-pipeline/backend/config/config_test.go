@@ -264,11 +264,12 @@ func TestDefaultReportFieldMapping_NoCandidateName(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		ReportSourceApplicationTitle: "applicationId",
-		"最终总分":                       "人才画像评分",
-		"匹配度等级-初":                    "匹配度等级",
-		"匹配度等级-中":                    "匹配度等级",
-		"匹配度等级-高":                    "匹配度等级",
+		ReportSourceApplicationTitle:     "applicationId",
+		ReportSourceRecommendedTimeTitle: "recommendedTime",
+		"最终总分":                           "人才画像评分",
+		"匹配度等级-初":                        "匹配度等级",
+		"匹配度等级-中":                        "匹配度等级",
+		"匹配度等级-高":                        "匹配度等级",
 	}
 	if len(defaultReportFieldMapping) != len(want) {
 		t.Fatalf("defaultReportFieldMapping 键数: got=%d want=%d (%v)", len(defaultReportFieldMapping), len(want), defaultReportFieldMapping)
@@ -280,7 +281,7 @@ func TestDefaultReportFieldMapping_NoCandidateName(t *testing.T) {
 	}
 }
 
-// TestDefaultReportAPIFieldMapping_Complete 验证基础字段默认映射覆盖 design D9 的全部八个逻辑字段键，
+// TestDefaultReportAPIFieldMapping_Complete 验证基础字段默认映射覆盖 design D9 的全部九个逻辑字段键，
 // 且默认列名与设计一致；岗位级别按业务要求不同步，故不在映射中。
 func TestDefaultReportAPIFieldMapping_Complete(t *testing.T) {
 	want := map[string]string{
@@ -289,6 +290,7 @@ func TestDefaultReportAPIFieldMapping_Complete(t *testing.T) {
 		ReportFieldKeyAcademicDegree: "学历",
 		ReportFieldKeyExperience:     "从业年限",
 		ReportFieldKeyContact:        "联系方式",
+		ReportFieldKeyEmail:          "个人邮箱",
 		ReportFieldKeySource:         "简历来源",
 		ReportFieldKeyRecruitHR:      "招聘HR",
 		ReportFieldKeyPassDate:       "通过日期",
@@ -304,7 +306,7 @@ func TestDefaultReportAPIFieldMapping_Complete(t *testing.T) {
 }
 
 // TestLoadSysConfig_ReportAPIFieldMappingMerge 验证 report_api_field_mapping 覆盖式合并：
-// 运营只改招聘HR 列名时其余八个默认键保留，且不污染包级默认映射。
+// 运营只改招聘HR 列名时其余九个默认键保留，且不污染包级默认映射。
 func TestLoadSysConfig_ReportAPIFieldMappingMerge(t *testing.T) {
 	original := defaultReportAPIFieldMapping[ReportFieldKeyRecruitHR]
 	hc := newHostConfig(map[hostconfigcap.SysConfigKey]string{
@@ -350,28 +352,20 @@ func TestLoad_ReportAPIFieldMappingDefault(t *testing.T) {
 	}
 }
 
-// TestLoad_ReportLookback 验证人才台账报表回溯窗口：未配置时取默认 7 天 / 2 天；
-// 配置正整数天数时按天覆盖；非法值（0、负数、非数字）保留默认值。
+// TestLoad_ReportLookback 验证人才台账报表已归档申请回溯窗口：未配置时取默认 2 天；
+// 配置正整数天数时按天覆盖；非法值（0、负数、非数字）保留默认值。未归档申请全量拉取，不再有回溯配置。
 func TestLoad_ReportLookback(t *testing.T) {
 	const day = 24 * time.Hour
 	cases := []struct {
-		name           string
-		values         map[hostconfigcap.SysConfigKey]string
-		wantUnarchived time.Duration
-		wantArchived   time.Duration
+		name         string
+		values       map[hostconfigcap.SysConfigKey]string
+		wantArchived time.Duration
 	}{
-		{"未配置取默认", map[hostconfigcap.SysConfigKey]string{}, 7 * day, 2 * day},
-		{"按天覆盖", map[hostconfigcap.SysConfigKey]string{
-			keyReportUnarchivedLookbackDays: "31",
-			keyReportArchivedLookbackDays:   "31",
-		}, 31 * day, 31 * day},
-		{"非法值保留默认", map[hostconfigcap.SysConfigKey]string{
-			keyReportUnarchivedLookbackDays: "0",
-			keyReportArchivedLookbackDays:   "abc",
-		}, 7 * day, 2 * day},
-		{"负数保留默认", map[hostconfigcap.SysConfigKey]string{
-			keyReportUnarchivedLookbackDays: "-3",
-		}, 7 * day, 2 * day},
+		{"未配置取默认", map[hostconfigcap.SysConfigKey]string{}, 2 * day},
+		{"按天覆盖", map[hostconfigcap.SysConfigKey]string{keyReportArchivedLookbackDays: "31"}, 31 * day},
+		{"零值保留默认", map[hostconfigcap.SysConfigKey]string{keyReportArchivedLookbackDays: "0"}, 2 * day},
+		{"非数字保留默认", map[hostconfigcap.SysConfigKey]string{keyReportArchivedLookbackDays: "abc"}, 2 * day},
+		{"负数保留默认", map[hostconfigcap.SysConfigKey]string{keyReportArchivedLookbackDays: "-3"}, 2 * day},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -379,9 +373,6 @@ func TestLoad_ReportLookback(t *testing.T) {
 			cfg, err := Load(context.Background(), &credServices{fakeServices: services})
 			if err != nil {
 				t.Fatalf("Load 不应报错: %v", err)
-			}
-			if cfg.ReportUnarchivedLookback != c.wantUnarchived {
-				t.Fatalf("未归档回溯窗口: got=%v want=%v", cfg.ReportUnarchivedLookback, c.wantUnarchived)
 			}
 			if cfg.ReportArchivedLookback != c.wantArchived {
 				t.Fatalf("已归档回溯窗口: got=%v want=%v", cfg.ReportArchivedLookback, c.wantArchived)
@@ -465,5 +456,19 @@ func TestJobEnabled_PerJobSwitch(t *testing.T) {
 func TestJobEnabled_NilServicesDefaultsTrue(t *testing.T) {
 	if !JobEnabled(context.Background(), nil, JobAIVerdict) {
 		t.Fatal("services 为 nil 时 JobEnabled 应缺省返回 true")
+	}
+}
+
+// TestDefaultFieldMapping_OrgColumns 守护 FB-9：面试状态表组织归属三列的默认列名与人才台账报表同名列一致。
+func TestDefaultFieldMapping_OrgColumns(t *testing.T) {
+	want := map[string]string{
+		FieldKeyStudio:       "工作室",
+		FieldKeyProjectGroup: "项目组",
+		FieldKeyDepartment:   "具体部门",
+	}
+	for key, col := range want {
+		if got := defaultFieldMapping[key]; got != col {
+			t.Fatalf("defaultFieldMapping[%q]: got=%q want=%q", key, got, col)
+		}
 	}
 }
