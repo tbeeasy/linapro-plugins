@@ -3,7 +3,8 @@
 //     并兼容 Bitable 数字列回读的科学计数法；任一段为空时不可定位。
 //   - syncUnarchived 路径一：未归档候选人逐条面试 upsert，已应约视频面试补视频链接，
 //     已取消判未应约且不写未应约原因（存量值保持不动）；同轮次多面试官各自成行；缺 groupInterviewId 的面试跳过；
-//     招聘HR 取 basicInfo.owner 工号经 Persons 旁路写入。
+//     招聘HR 取 basicInfo.owner 工号经 Persons 旁路写入；工作室/项目组/具体部门按面试前最近一次推荐写入，
+//     匹配不到不清空、命中行已有值只补空（FB-9/FB-10）。
 //   - syncArchived 路径二：已归档候选人仅更新是否应约，无匹配行时跳过。
 //   - beijingYesterdayRange 生成北京时间「昨日0点~当前」范围。
 //
@@ -13,10 +14,12 @@ package job
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -202,7 +205,7 @@ func TestSyncUnarchived_CreatesAndUpdatesWithVideoAndAttend(t *testing.T) {
 		compositeKey("123", "1001"): {recordID: "recA1", fields: lark.Row{"申请ID": "123", "groupInterviewId": "1001"}},
 	}
 
-	creates, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver)
+	creates, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -326,7 +329,7 @@ func TestSyncUnarchived_SameRoundMultipleInterviewers(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -369,7 +372,7 @@ func TestSyncUnarchived_VideoURLByInterviewID(t *testing.T) {
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver)
+	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -409,7 +412,7 @@ func TestSyncUnarchived_NonVideoDoesNotCallVideoAPI(t *testing.T) {
 
 	cfg := &config.Config{InterviewStageID: 105021, MokaOperatorEmail: "admin@example.com"}
 	cols := defaultTestColumns()
-	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver)
+	creates, _, _, err := syncUnarchived(context.Background(), cfg, mc, map[string]existingRow{}, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -488,7 +491,7 @@ func TestSyncUnarchived_NoChangeFreezes(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -520,7 +523,7 @@ func TestSyncUnarchived_RecruitHRChangeUpdates(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	_, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	_, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -556,7 +559,7 @@ func TestSyncUnarchived_KeepsStoredUnattendReason(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -590,7 +593,7 @@ func TestSyncUnarchived_InterviewerSetEquivalentFreezes(t *testing.T) {
 	}
 	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
 
-	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver)
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver, nil)
 	if err != nil {
 		t.Fatalf("syncUnarchived: %v", err)
 	}
@@ -680,5 +683,129 @@ func TestBuildRowPersons(t *testing.T) {
 	// 全部为空返回 nil。
 	if got := buildRowPersons(cols, nil, nil); got != nil {
 		t.Errorf("全部为空应返回 nil: %v", got)
+	}
+}
+
+// TestSyncUnarchived_WritesOrgColumns 验证路径一写入组织归属（FB-9）：一个申请两次推荐（9/1、10/1）、四场面试：
+//   - 9/10、9/20 新建行写 9/1 的三列，10/20 新建行写 10/1 的三列（10/1 具体部门为空则不写该列）；
+//   - 8/20 面试早于全部推荐，命中现有行（工作室存量值「旧值」）时更新不含工作室列，存量值不被清空。
+func TestSyncUnarchived_WritesOrgColumns(t *testing.T) {
+	unarchived := fmt.Sprintf(`{"code":200,"msg":"success","data":[
+		{"basicInfo":{"applicationId":123,"name":"张三","archived":false},
+		 "interviewInfo":[
+			{"groupInterviewId":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":%d},
+			{"groupInterviewId":2,"roundName":"复试","interviewType":"现场面试","status":"已结束","startTime":%d},
+			{"groupInterviewId":3,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":%d},
+			{"groupInterviewId":4,"roundName":"预约","interviewType":"现场面试","status":"已结束","startTime":%d}
+		 ]}
+	]}`, bjMs(9, 10), bjMs(9, 20), bjMs(10, 20), bjMs(8, 20))
+	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
+
+	cfg := &config.Config{InterviewStageID: 105021}
+	cols := defaultTestColumns()
+	cols.studio, cols.projectGroup, cols.department = "工作室", "项目组", "具体部门"
+	orgIdx := orgIndex{"123": {
+		{recommendedMs: bjMs(9, 1), values: map[string]string{"工作室": "室A", "项目组": "组A", "具体部门": "部A"}},
+		{recommendedMs: bjMs(10, 1), values: map[string]string{"工作室": "室B", "项目组": "组B"}},
+	}}
+	existingRows := map[string]existingRow{
+		compositeKey("123", "4"): {recordID: "rec4", fields: lark.Row{"申请ID": "123", "groupInterviewId": "4", "工作室": "旧值"}},
+	}
+
+	creates, updates, _, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), map[string]int{}, testOpenIDResolver, orgIdx)
+	if err != nil {
+		t.Fatalf("syncUnarchived: %v", err)
+	}
+	if len(creates) != 3 {
+		t.Fatalf("expected 3 creates, got %d", len(creates))
+	}
+	want := map[string][3]string{
+		"1": {"室A", "组A", "部A"},
+		"2": {"室A", "组A", "部A"},
+		"3": {"室B", "组B", ""},
+	}
+	for _, c := range creates {
+		gid := asString(c.Fields["groupInterviewId"])
+		w, ok := want[gid]
+		if !ok {
+			t.Fatalf("unexpected create groupInterviewId=%q", gid)
+		}
+		for i, col := range orgTestCols {
+			v, has := c.Fields[col]
+			if w[i] == "" {
+				if has {
+					t.Errorf("面试 %s 的 %s 应不写入, got %v", gid, col, v)
+				}
+				continue
+			}
+			if asString(v) != w[i] {
+				t.Errorf("面试 %s 的 %s: got %v want %s", gid, col, v, w[i])
+			}
+		}
+	}
+	if len(updates) != 1 {
+		t.Fatalf("expected 1 update, got %d", len(updates))
+	}
+	for _, col := range orgTestCols {
+		if _, has := updates[0].Fields[col]; has {
+			t.Fatalf("早于全部推荐的面试不应写 %s（存量值保持不变）: %v", col, updates[0].Fields)
+		}
+	}
+}
+
+// TestSyncUnarchived_OrgColumnsOnlyFillBlanks 验证组织归属只补空（FB-10）：
+//   - 命中行「工作室」已有人工值、「项目组」「具体部门」为空 → 更新只含后两列，工作室保持人工值；
+//   - 三列均已有值（与报表不同）且其余列一致 → 该行冻结，不覆盖人工值。
+//
+// 改前（按差异更新）两行都会把工作室改写为报表值，本测试失败。
+func TestSyncUnarchived_OrgColumnsOnlyFillBlanks(t *testing.T) {
+	ms1, ms2 := bjMs(12, 10), bjMs(12, 11)
+	unarchived := fmt.Sprintf(`{"code":200,"msg":"success","data":[
+		{"basicInfo":{"applicationId":123,"name":"张三","archived":false},
+		 "interviewInfo":[
+			{"groupInterviewId":1,"roundName":"初试","interviewType":"现场面试","status":"已结束","startTime":%d},
+			{"groupInterviewId":2,"roundName":"复试","interviewType":"现场面试","status":"已结束","startTime":%d}
+		 ]}
+	]}`, ms1, ms2)
+	mc := mokaEhrServer(t, unarchived, `{"code":200,"msg":"success","data":[]}`, `{"code":0,"data":[]}`, nil)
+
+	cfg := &config.Config{InterviewStageID: 105021}
+	cols := defaultTestColumns()
+	cols.studio, cols.projectGroup, cols.department = "工作室", "项目组", "具体部门"
+	orgIdx := orgIndex{"123": {
+		{recommendedMs: bjMs(12, 9), values: map[string]string{"工作室": "室C", "项目组": "组C", "具体部门": "部C"}},
+	}}
+	base := func(gid, round string, ms int64) lark.Row {
+		return lark.Row{
+			"申请ID": "123", "groupInterviewId": gid, "姓名": "张三", "面试轮次": round,
+			"面试方式": "现场面试", "面试时间": strconv.FormatInt(ms, 10), "是否应约": "已应约",
+		}
+	}
+	row1 := base("1", "初试", ms1)
+	row1["工作室"] = "人工室"
+	row2 := base("2", "复试", ms2)
+	row2["工作室"], row2["项目组"], row2["具体部门"] = "人工室", "人工组", "人工部"
+	existingRows := map[string]existingRow{
+		compositeKey("123", "1"): {recordID: "rec1", fields: row1},
+		compositeKey("123", "2"): {recordID: "rec2", fields: row2},
+	}
+	fieldTypes := map[string]int{"面试时间": larkbitablesdk.TypeDateTime}
+
+	creates, updates, frozen, err := syncUnarchived(context.Background(), cfg, mc, existingRows, cols, testKeyCols(cols), fieldTypes, testOpenIDResolver, orgIdx)
+	if err != nil {
+		t.Fatalf("syncUnarchived: %v", err)
+	}
+	if len(creates) != 0 || len(updates) != 1 || frozen != 1 {
+		t.Fatalf("expected 0 create / 1 update / 1 frozen, got %d / %d / %d: %+v", len(creates), len(updates), frozen, updates)
+	}
+	upd := updates[0]
+	if upd.RecordID != "rec1" {
+		t.Fatalf("应只更新 rec1, got %s", upd.RecordID)
+	}
+	if _, has := upd.Fields["工作室"]; has {
+		t.Fatalf("已有人工值的工作室不应被覆盖: %v", upd.Fields)
+	}
+	if asString(upd.Fields["项目组"]) != "组C" || asString(upd.Fields["具体部门"]) != "部C" || len(upd.Fields) != 2 {
+		t.Fatalf("应只补写项目组、具体部门: %v", upd.Fields)
 	}
 }

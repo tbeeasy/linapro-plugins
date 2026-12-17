@@ -3,7 +3,8 @@
 // interviewInfo（逐面试轮次）：
 //   - 路径一（未归档 archived=false）：逐条面试提取面试轮次/方式/时间/视频链接/是否应约，
 //     并按 basicInfo.owner 写招聘HR；已应约且视频面试时调 GetInterviewInformation 补视频链接；
-//     按 applicationId+groupInterviewId upsert。
+//     按 applicationId+groupInterviewId upsert；工作室/项目组/具体部门取自人才台账报表中面试前最近一次推荐
+//     （见 interview_org.go，FB-9）。
 //   - 路径二（已归档 archived=true + 昨日0点至今）：仅更新是否应约一列，不新建行。
 //
 // 是否应约按面试 status 判定：「已取消」同时涵盖未应约与应约后未到场，均写未应约。
@@ -53,11 +54,14 @@ type interviewColumns struct {
 	recruitHR        string // 招聘HR 人员列（basicInfo.owner.employeeId 工号→open_id）
 	videoURL         string // 视频面试链接列
 	attendResult     string // 是否应约列
+	studio           string // 工作室列（取自人才台账报表同名列，FB-9）
+	projectGroup     string // 项目组列（取自人才台账报表同名列，FB-9）
+	department       string // 具体部门列（取自人才台账报表同名列，FB-9）
 }
 
 // RunInterviewSync 执行需求2 面试状态同步：从面试阶段分未归档/已归档两条路径拉取候选人，
 // 按 applicationId+groupInterviewId 匹配面试状态表现有行，未归档路径 upsert 面试轮次/方式/时间/
-// 视频链接/是否应约/面试官/招聘HR，
+// 视频链接/是否应约/面试官/招聘HR/工作室/项目组/具体部门（后三列每轮只读一次人才台账报表，读取失败时本轮跳过），
 // 已归档路径仅更新是否应约。回写目标为面试状态表（未配置时回退候选人决策表）。
 func RunInterviewSync(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client) error {
 	cols := resolveInterviewColumns(cfg.FieldMapping)
@@ -110,8 +114,12 @@ func RunInterviewSync(ctx context.Context, cfg *config.Config, mokaClient *mokab
 
 	keyCols := []string{cols.applicationID, cols.groupInterviewID}
 
+	// 组织归属（工作室/项目组/具体部门）取自人才台账报表：每轮只读一次、建内存索引，逐条面试只查内存。
+	// 报表未配置或读取失败时索引为 nil，三列本轮跳过，不阻断面试同步（见 design D12）。
+	orgIdx := loadOrgIndex(ctx, cfg, lc, cols.orgColumns())
+
 	// 路径一：未归档候选人，全量 upsert（经规划器做字段级差异比对）。
-	creates, updates, frozenUnarchived, err := syncUnarchived(ctx, cfg, mokaClient, existingRows, cols, keyCols, fieldTypes, resolveOpenIDs)
+	creates, updates, frozenUnarchived, err := syncUnarchived(ctx, cfg, mokaClient, existingRows, cols, keyCols, fieldTypes, resolveOpenIDs, orgIdx)
 	if err != nil {
 		return err
 	}
@@ -156,6 +164,9 @@ func resolveInterviewColumns(m map[string]string) interviewColumns {
 		recruitHR:        m[config.FieldKeyRecruitHR],
 		videoURL:         m[config.FieldKeyVideoURL],
 		attendResult:     m[config.FieldKeyAttendResult],
+		studio:           m[config.FieldKeyStudio],
+		projectGroup:     m[config.FieldKeyProjectGroup],
+		department:       m[config.FieldKeyDepartment],
 	}
 }
 
@@ -183,7 +194,9 @@ func roundKey(appID int64, round mokabackend.InterviewRound) string {
 // 已应约的视频面试轮次若 interviewInfo 内视频链接为空，批量调 GetInterviewInformation 补齐。
 // resolveOpenIDs 把工号解析为 open_id 集合：面试官按每条面试解析，招聘HR 按申请解析一次后
 // 复用到该申请的全部面试行；两者经 desiredRow.persons 旁路交规划器按集合比差、经 op.Persons 写入。
-func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client, existingRows map[string]existingRow, cols interviewColumns, keyCols []string, fieldTypes map[string]int, resolveOpenIDs func(employeeNos []string) []string) (creates []lark.CreateOp, updates []lark.UpdateOp, frozen int, err error) {
+// orgIdx 为人才台账报表组织归属索引：每条面试取面试前最近一次推荐的工作室/项目组/具体部门，
+// 匹配不到、面试时间无法解析或 orgIdx 为 nil 时三列不写（不清空表内已有值）。
+func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabackend.Client, existingRows map[string]existingRow, cols interviewColumns, keyCols []string, fieldTypes map[string]int, resolveOpenIDs func(employeeNos []string) []string, orgIdx orgIndex) (creates []lark.CreateOp, updates []lark.UpdateOp, frozen int, err error) {
 	archived := false
 	apps, err := mokaClient.EhrApplications(ctx, mokabackend.EhrApplicationsQuery{
 		StageIDs: []int64{cfg.InterviewStageID},
@@ -206,6 +219,7 @@ func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabac
 	var (
 		desired          []desiredRow
 		hrOwners, hrHits int // 有归属人工号的申请数 / 解析到 open_id 的申请数，供招聘HR 降级排障
+		orgHits          int // 匹配到人才台账报表通过记录的面试数，供组织归属排障
 	)
 	for _, app := range apps {
 		appID := app.BasicInfo.ApplicationID
@@ -245,6 +259,14 @@ func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabac
 				videoURL = videoLookup.find(appID, round)
 			}
 			setCol(row, cols.videoURL, videoURL)
+			// 组织归属：取推荐时间严格早于面试时间的最近一次推荐；匹配不到或面试时间无法解析时不写（不清空）。
+			// 只补空：命中行该列已有值（含人工维护）时不覆盖（FB-10）。
+			if interviewMs, ok := parseDateMillis(round.StartTime.String()); ok {
+				if org := orgIdx.find(appID, interviewMs); org != nil {
+					orgHits++
+					fillOrgBlanks(row, org, existingRows[key])
+				}
+			}
 			// 唯一键列恒定出现：更新时被 keyCols 跳过、新建时作为键列写入。
 			row[cols.applicationID] = strconv.FormatInt(appID, 10)
 			row[cols.groupInterviewID] = strconv.FormatInt(round.GroupInterviewID, 10)
@@ -254,6 +276,9 @@ func syncUnarchived(ctx context.Context, cfg *config.Config, mokaClient *mokabac
 	}
 	if cols.recruitHR != "" {
 		logger.Infof(ctx, "interview-sync: 招聘HR 列 有归属人工号的申请 %d 个, 解析到 open_id %d 个", hrOwners, hrHits)
+	}
+	if orgIdx != nil {
+		logger.Infof(ctx, "interview-sync: 组织归属 面试 %d 场匹配到人才台账报表通过记录, 其余本轮不写", orgHits)
 	}
 
 	res := planDiff(desired, existingRows, keyCols, fieldTypes)
